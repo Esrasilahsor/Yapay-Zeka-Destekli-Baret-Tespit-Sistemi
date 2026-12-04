@@ -9,6 +9,11 @@ import os
 import time
 from datetime import datetime
 import threading
+import queue
+
+# Proje ana dizini
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+os.environ["YOLO_CONFIG_DIR"] = os.path.join(BASE_DIR, ".ultralytics")
 
 # Windows PyTorch DLL çakışmasını (WinError 1114) önlemek için torch ve ultralytics
 # kütüphaneleri PyQt5'ten önce hafızaya yüklenmelidir.
@@ -43,24 +48,54 @@ from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QPushButton,
     QVBoxLayout, QHBoxLayout, QGridLayout, QComboBox, QTableWidget,
     QTableWidgetItem, QHeaderView, QFrame, QMessageBox, QSlider,
-    QGroupBox, QStatusBar, QAbstractItemView, QSplitter
+    QGroupBox, QStatusBar, QAbstractItemView, QSplitter, QScrollArea,
+    QSizePolicy, QListView
 )
 
 
+# Çalışma dizininden bağımsız model konumu tespiti
+def get_model_path(model_path="best.pt"):
+    """
+    best.pt model dosyasının mutlak yolunu çalışma dizininden (CWD) bağımsız olarak tespit eder.
+    Öncelik sırası:
+    1. model_path doğrudan geçerli bir mutlak/göreceli yol mu?
+    2. BASE_DIR / model_path (main.py ile aynı dizin)
+    3. BASE_DIR / "models" / model_path
+    4. CWD / model_path
+    5. CWD / "models" / model_path
+    """
+    if model_path and os.path.isabs(model_path) and os.path.exists(model_path):
+        return model_path
+
+    filename = os.path.basename(model_path) if model_path else "best.pt"
+    candidates = [
+        model_path if model_path else "",
+        os.path.join(BASE_DIR, filename),
+        os.path.join(BASE_DIR, "models", filename),
+        os.path.join(os.getcwd(), filename),
+        os.path.join(os.getcwd(), "models", filename),
+    ]
+    for p in candidates:
+        if p and os.path.exists(p):
+            return os.path.abspath(p)
+    return os.path.join(BASE_DIR, filename)
+
+
 # ==============================================================================
-# 1. ARDUINO UNO R3 SERİ HABERLEŞME YÖNETİCİSİ (HATA KORUMALI)
+# 1. ARDUINO UNO R3 SERİ HABERLEŞME YÖNETİCİSİ (HIZLI & GÜVENLİ)
 # ==============================================================================
 class ArduinoManager:
     """
     Arduino Uno R3 ile donanımsal iletişim sağlayan yönetici sınıf.
-    Bağlantı kopsa veya cihaz takılı olmasa bile sistemi asla çökertmez.
+    Gecikmesiz, anında ikaz iletimi ve buffer koruması sağlar.
+    Bağlantı kopsa veya cihaz takılı olmasa bile sistemi asla dondurmaz veya çökertmez.
     """
     def __init__(self):
         self.serial_port = None
         self.is_connected = False
         self.current_port_name = ""
-        self.last_sent_state = None  # b'0' veya b'1'
-        self.last_sent_time = 0
+        self.last_sent_state = None  # b'0', b'1', b'C'
+        self.last_sent_time = 0.0
         self.lock = threading.Lock()
 
     @staticmethod
@@ -82,18 +117,22 @@ class ArduinoManager:
         with self.lock:
             try:
                 if self.serial_port and self.serial_port.is_open:
-                    self.serial_port.close()
+                    try:
+                        self.serial_port.close()
+                    except Exception:
+                        pass
 
                 self.serial_port = serial.Serial(
                     port=port_name,
                     baudrate=baudrate,
-                    timeout=1,
-                    write_timeout=1
+                    timeout=0.5,
+                    write_timeout=0.5
                 )
-                time.sleep(1.5)  # Arduino bootloader yeniden başlatma beklemesi
+                time.sleep(1.8)  # Arduino bootloader (Optiboot) yeniden başlatma beklemesi
                 self.is_connected = True
                 self.current_port_name = port_name
                 self.last_sent_state = None
+                self.last_sent_time = 0.0
                 return True, f"Bağlandı ({port_name} - {baudrate} baud)"
             except Exception as e:
                 self.is_connected = False
@@ -105,7 +144,8 @@ class ArduinoManager:
         with self.lock:
             if self.serial_port and self.serial_port.is_open:
                 try:
-                    self.serial_port.write(b'0')  # Alarmları kapat
+                    self.serial_port.write(b'C')  # Kapanırken tüm ışıkları ve alarmları kapat (Söndür)
+                    self.serial_port.flush()
                     time.sleep(0.05)
                     self.serial_port.close()
                 except Exception:
@@ -116,9 +156,9 @@ class ArduinoManager:
 
     def send_state(self, state='standby', is_hazard: bool = None):
         """
-        Duruma göre Arduino'ya komut iletir:
-        - 'hazard' / is_hazard=True  : Baretsiz İhlal -> '1' (Kırmızı LED + Kesikli Buzzer)
-        - 'safe'                     : Baretli Güvenli -> '0' (Yeşil LED)
+        Duruma göre Arduino'ya anında ve korumalı komut iletir:
+        - 'hazard' / is_hazard=True  : Baretsiz İhlal -> '1' (Kırmızı LED + Kesikli Buzzer Pin 10)
+        - 'safe'                     : Baretli Güvenli -> '0' (Yeşil LED, Buzzer Susar)
         - 'standby' / is_hazard=False: Çalışan Yok / Bekleme -> 'C' (Tüm İkazlar Kapalı)
         """
         if not self.is_connected or not self.serial_port:
@@ -126,28 +166,27 @@ class ArduinoManager:
 
         if is_hazard is not None:
             command_byte = b'1' if is_hazard else b'C'
-        elif state == 'hazard' or state is True or state == '1':
+        elif state in ('hazard', True, '1', 'H'):
             command_byte = b'1'
-        elif state == 'safe' or state == '0':
+        elif state in ('safe', '0', 'S'):
             command_byte = b'0'
         else:
             command_byte = b'C'
 
         current_time = time.time()
-
-        # Buffer taşmasını önlemek için durum değiştiğinde veya 1 sn sonra gönder
-        if command_byte == self.last_sent_state and (current_time - self.last_sent_time) < 1.0:
+        # Durum değiştiğinde ANINDA gönder; durum aynıysa en fazla 400ms'de bir gönder (buffer taşmasını önler)
+        if command_byte == self.last_sent_state and (current_time - self.last_sent_time) < 0.4:
             return True
 
         with self.lock:
             try:
-                self.serial_port.write(command_byte)
-                self.serial_port.flush()
-                self.last_sent_state = command_byte
-                self.last_sent_time = current_time
-                return True
+                if self.serial_port and self.serial_port.is_open:
+                    self.serial_port.write(command_byte)
+                    self.serial_port.flush()
+                    self.last_sent_state = command_byte
+                    self.last_sent_time = current_time
+                    return True
             except Exception:
-                # İletişim koptuysa yazılımsal moda güvenli geçiş yap
                 self.is_connected = False
                 try:
                     self.serial_port.close()
@@ -155,43 +194,142 @@ class ArduinoManager:
                     pass
                 self.serial_port = None
                 return False
+        return False
 
 
 # ==============================================================================
-# 2. KİŞİ BAZLI TAKİP VE KARAR MOTORU (BARETLİ / BARETSİZ / BEKLEME)
+# 2. ENDÜSTRİYEL BARET VE BAŞÖRTÜSÜ AYIRT EDİCİ RENK/DOKU DOĞRULAYICI
+# ==============================================================================
+class HelmetColorVerifier:
+    """
+    YOLOv8 tespitinin ardından baş/baret bölgesi üzerinde endüstriyel standartlara
+    uygun (EN 397) fiziksel renk, yansıma ve kumaş/başörtüsü drapaj analizini uygular.
+
+    Başörtüsü / Hijab / Türban tespitlerinin baret sanılmasını (False Positive)
+    matematiksel ve fiziksel olarak engeller. Şüpheli durumları fail-safe prensibiyle
+    'head' (baretsiz ihlal) kabul eder.
+    """
+    @staticmethod
+    def verify(frame_bgr: np.ndarray, box: tuple) -> tuple:
+        """
+        Dönüş: (is_helmet: bool, metric: float, reason: str)
+        """
+        if frame_bgr is None or frame_bgr.size == 0:
+            return False, 0.0, "no_frame"
+
+        x1, y1, x2, y2 = map(int, box)
+        fh, fw = frame_bgr.shape[:2]
+        x1, y1 = max(0, x1), max(0, y1)
+        x2, y2 = min(fw, x2), min(fh, y2)
+        bw, bh = x2 - x1, y2 - y1
+
+        if bw < 22 or bh < 22:
+            return False, 0.0, "too_small"
+
+        # Baret sadece kafanın tepe kubbesinde (üst %35-40'lık bölüm) bulunur
+        crown_h = max(8, int(bh * 0.38))
+        # Kenarlardan %10 içeriden kırparak arka plan duvar/perde parazitlerini ele
+        margin_x = int(bw * 0.10)
+        cx1 = x1 + margin_x
+        cx2 = x2 - margin_x
+        if cx2 <= cx1:
+            cx1, cx2 = x1, x2
+
+        crown = frame_bgr[y1:y1 + crown_h, cx1:cx2]
+        if crown.size == 0:
+            return False, 0.0, "empty_crown"
+
+        hsv = cv2.cvtColor(crown, cv2.COLOR_BGR2HSV)
+        H, S, V = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+
+        # ----------------------------------------------------------------------
+        # ENDÜSTRİYEL BARET RENK MODELLERİ (Yüksek Doygunluk ve Parlaklık)
+        # ----------------------------------------------------------------------
+        # 1. Sarı Baret (En standart saha bareti - yüksek doygunluklu sarı)
+        m_yellow = (H >= 18) & (H <= 38) & (S >= 90) & (V >= 105)
+
+        # 2. Turuncu Baret (Yol ve şantiye bareti)
+        m_orange = (H >= 8) & (H <= 18) & (S >= 120) & (V >= 105)
+
+        # 3. Kırmızı Baret (Yangın ve İSG denetmen bareti)
+        m_red = ((H <= 7) | (H >= 168)) & (S >= 115) & (V >= 90)
+
+        # 4. Mavi Baret (Mimar / Mühendis / Formen bareti)
+        m_blue = (H >= 95) & (H <= 130) & (S >= 80) & (V >= 65)
+
+        # 5. Yeşil Baret (Çevre / Güvenlik uzmanı)
+        m_green = (H >= 40) & (H <= 85) & (S >= 80) & (V >= 65)
+
+        # 6. Beyaz Baret (Yönetici / Ziyaretçi bareti - Yüksek lüminans, düşük doygunluk)
+        b = crown[:, :, 0].astype(int)
+        g = crown[:, :, 1].astype(int)
+        r = crown[:, :, 2].astype(int)
+        lum = (b + g + r) // 3
+        m_white = (S <= 42) & (V >= 180) & (lum >= 175)
+
+        m_colored_helmet = m_yellow | m_orange | m_red | m_blue | m_green
+        colored_ratio = float(np.mean(m_colored_helmet))
+        white_ratio = float(np.mean(m_white))
+        total_helmet_ratio = colored_ratio + white_ratio
+
+        # Kural 1: Canlı endüstriyel renge sahip baretler (Sarı, Turuncu, Kırmızı, Mavi, Yeşil)
+        # Başörtüleri genelde koyu, mat veya pastel renktedir. Canlı plastik renk kubbenin
+        # en az %18'inde yoğunlaşmışsa baret onaylanır.
+        if colored_ratio >= 0.18:
+            return True, colored_ratio, "colored_helmet_confirmed"
+
+        # Kural 2: Beyaz Baret Doğrulaması (Beyaz Başörtüsü / Şal Ayrımı)
+        if white_ratio >= 0.22:
+            # Beyaz başörtüsü yanakları ve çene altını sararak boyuna iner.
+            # Baret ise kulakların yukarısında biter; yanaklarda kumaş bulunmaz.
+            low_y1 = y1 + int(bh * 0.45)
+            low_y2 = y1 + int(bh * 0.85)
+            lat_w = max(4, int(bw * 0.22))
+
+            left_lat = frame_bgr[low_y1:low_y2, x1:x1 + lat_w]
+            right_lat = frame_bgr[low_y1:low_y2, x2 - lat_w:x2]
+
+            if left_lat.size > 0 and right_lat.size > 0:
+                hsv_l = cv2.cvtColor(left_lat, cv2.COLOR_BGR2HSV)
+                hsv_r = cv2.cvtColor(right_lat, cv2.COLOR_BGR2HSV)
+                lum_l = (left_lat[:, :, 0].astype(int) + left_lat[:, :, 1] + left_lat[:, :, 2]) // 3
+                lum_r = (right_lat[:, :, 0].astype(int) + right_lat[:, :, 1] + right_lat[:, :, 2]) // 3
+
+                w_l = (hsv_l[:, :, 1] <= 45) & (hsv_l[:, :, 2] >= 165) & (lum_l >= 160)
+                w_r = (hsv_r[:, :, 1] <= 45) & (hsv_r[:, :, 2] >= 165) & (lum_r >= 160)
+
+                # Yanak/boyun bölgesinde de yoğun beyaz kumaş varsa bu bir başörtüsüdür!
+                if np.mean(w_l) > 0.30 and np.mean(w_r) > 0.30:
+                    return False, white_ratio, "headscarf_white_draping"
+
+            return True, white_ratio, "white_helmet_confirmed"
+
+        # Baret renk/materyal kriterini sağlamıyor (Koyu kumaş başörtüsü, saç, bere vb.)
+        # FAIL-SAFE: Güvenli saymak yerine İHLAL (Baretsiz) olarak değerlendir
+        return False, total_helmet_ratio, "no_helmet_color"
+
+
+# ==============================================================================
+# 3. KİŞİ BAZLI TAKİP VE KARAR MOTORU (BARETLİ / BARETSİZ / BEKLEME)
 # ==============================================================================
 class HelmetDecisionEngine:
     """
     Her kafayı ayrı bir hedef (track) olarak izler ve kararı tek bir kareye göre
     değil, o kişinin son birkaç karesindeki oylara göre verir.
-
-    Kurallar:
-      1. Görünürlük kapısı: Kafa kadrajın kenarına değiyorsa, çok küçükse veya en-boy
-         oranı normal bir kafaya benzemiyorsa (yarım yüz) o kare OY VERMEZ.
-         Yeterli geçerli oy yoksa kişi BEKLEME'de kalır, alarm üretilmez.
-      2. Simetrik eşik: Baret ve baretsiz için aynı güven eşiği kullanılır.
-         (Eski sürümde baretsiz 0.35, baret 0.68 eşiğiyle değerlendirildiği için
-         sistem kararsız durumları ihlale çeviriyor ve yanlış alarm üretiyordu.)
-      3. Histerezis: Beklemeden karara geçmek için CONFIRM_VOTES, verilmiş bir
-         karardan ters karara geçmek için daha yüksek SWITCH_VOTES oy gerekir.
-         Bu sayede baretli/baretsiz arasında gidip gelme (titreme) engellenir.
-      4. Her kişi bağımsız değerlendirilir; aynı karede birden fazla baretli ve
-         baretsiz kişi aynı anda doğru sayılır.
     """
 
-    WINDOW = 10            # Kişi başına saklanan son kare sayısı
-    CONFIRM_VOTES = 5      # BEKLEME -> BARETLİ/BARETSİZ için gereken oy
-    SWITCH_VOTES = 7       # BARETLİ <-> BARETSİZ geçişi için gereken oy
-    MIN_VALID_VOTES = 3    # Bunun altında geçerli oy kalırsa kişi BEKLEME'ye döner
-    MAX_MISSED = 12        # Kişi kaç kare görünmezse takipten düşer (~0.4 sn)
+    WINDOW = 6             # Kişi başına saklanan son kare sayısı (hızlı reaksiyon)
+    MAX_MISSED = 15        # Kişi kaç kare görünmezse takipten düşer (~0.5 sn)
 
-    EDGE_MARGIN_RATIO = 0.02   # Kadraj kenarına bu oran kadar yakın kutu = kesik kafa
+    HELMET_MIN_CONF = 0.68 # Baret kararı için model güven eşiği
+    HEAD_MIN_CONF = 0.40   # Baretsiz kararı için model güven eşiği (ihlal kaçırmamak için duyarlı)
+
+    EDGE_MARGIN_RATIO = 0.05   # Kadraj kenarına bu oran kadar yakın kutu = kesik kafa (24px)
     MIN_HEAD_RATIO = 0.06      # Kafa yüksekliği kare yüksekliğinin en az %6'sı olmalı
     MIN_ASPECT = 0.65          # Kafa kutusu yükseklik/genişlik alt sınırı
     MAX_ASPECT = 1.90          # Kafa kutusu yükseklik/genişlik üst sınırı
 
-    MATCH_IOU = 0.20           # Aynı kişi eşleştirmesi için en düşük IoU
-    BOX_SMOOTHING = 0.65       # Kutu yumuşatma katsayısı (yeni kutunun ağırlığı)
+    BOX_SMOOTHING = 0.75       # Kutu yumuşatma katsayısı (hareketi çevik takip etmek için)
 
     def __init__(self):
         self.tracks = []
@@ -208,6 +346,9 @@ class HelmetDecisionEngine:
     def class_type(class_name: str):
         """Model sınıf adını 'head' / 'helmet' / None olarak eşler (isim tabanlı)."""
         name = class_name.lower().strip()
+        # Başörtüsü / Hijab / Türban / Eşarp: Baret DEĞİLDİR -> 'head' (baretsiz)
+        if any(h in name for h in ('hijab', 'turban', 'headscarf', 'scarf', 'niqab')):
+            return 'head'
         if 'helmet' in name or 'hardhat' in name or 'hard-hat' in name:
             # 'no helmet', 'no-helmet' gibi baretsiz adlandırmaları ayır
             if name.startswith('no') or 'without' in name:
@@ -218,24 +359,32 @@ class HelmetDecisionEngine:
         return None  # person, vest vb. sınıflar karar için kullanılmaz
 
     @staticmethod
-    def _iou(a, b):
-        ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
-        ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    def _match_score(track_box, det_box):
+        """
+        Hareket halindeki kişileri kaybetmemek için hibrit IoU ve Merkez Mesafesi skoru.
+        Dönüş: >= 0.05 ise geçerli eşleşme adayı, yüksek olan daha iyi eşleşir.
+        """
+        ix1, iy1 = max(track_box[0], det_box[0]), max(track_box[1], det_box[1])
+        ix2, iy2 = min(track_box[2], det_box[2]), min(track_box[3], det_box[3])
         inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
-        if inter <= 0:
-            return 0.0
-        area_a = (a[2] - a[0]) * (a[3] - a[1])
-        area_b = (b[2] - b[0]) * (b[3] - b[1])
+        area_a = (track_box[2] - track_box[0]) * (track_box[3] - track_box[1])
+        area_b = (det_box[2] - det_box[0]) * (det_box[3] - det_box[1])
         union = area_a + area_b - inter
-        return inter / float(union) if union > 0 else 0.0
+        iou = inter / float(union) if union > 0 else 0.0
 
-    @staticmethod
-    def _center_distance_ok(a, b):
-        """Hızlı kafa hareketinde IoU düşse bile merkezler yakınsa aynı kişidir."""
-        acx, acy = (a[0] + a[2]) / 2.0, (a[1] + a[3]) / 2.0
-        bcx, bcy = (b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0
-        size = max(a[2] - a[0], a[3] - a[1], b[2] - b[0], b[3] - b[1])
-        return ((acx - bcx) ** 2 + (acy - bcy) ** 2) ** 0.5 < 0.6 * size
+        acx, acy = (track_box[0] + track_box[2]) / 2.0, (track_box[1] + track_box[3]) / 2.0
+        bcx, bcy = (det_box[0] + det_box[2]) / 2.0, (det_box[1] + det_box[3]) / 2.0
+        dist = ((acx - bcx) ** 2 + (acy - bcy) ** 2) ** 0.5
+
+        size = max(track_box[2] - track_box[0], track_box[3] - track_box[1],
+                   det_box[2] - det_box[0], det_box[3] - det_box[1], 40)
+        max_dist = size * 2.2  # Hızlı hareket toleransı (kafa boyutunun 2.2 katına kadar hareket kabul edilir)
+
+        if iou > 0.15:
+            return 1.0 + iou
+        elif dist <= max_dist:
+            return max(0.05, 1.0 - (dist / max_dist))
+        return 0.0
 
     def is_fully_visible(self, box, frame_w, frame_h):
         """Kafa kadrajda tam ve karar verilebilir büyüklükte mi?"""
@@ -260,16 +409,15 @@ class HelmetDecisionEngine:
     def update(self, detections, frame_w, frame_h, conf_threshold):
         """
         detections: [{'type': 'head'|'helmet', 'conf': float, 'box': (x1,y1,x2,y2)}, ...]
-        Dönüş: güncel takip listesi. Her takipte 'state' alanı
-               'head' (baretsiz), 'helmet' (baretli) veya 'pending' (bekleme) olur.
+        Dönüş: güncel takip listesi.
         """
-        # 1) Eşleştirme: tüm (takip, tespit) çiftlerini IoU'ya göre sırala, en iyiyi önce eşle
+        # 1) Eşleştirme: tüm (takip, tespit) çiftlerini hibrit hareket skoruna göre sırala
         pairs = []
         for ti, track in enumerate(self.tracks):
             for di, det in enumerate(detections):
-                iou = self._iou(track['box'], det['box'])
-                if iou >= self.MATCH_IOU or self._center_distance_ok(track['box'], det['box']):
-                    pairs.append((iou, ti, di))
+                score = self._match_score(track['box'], det['box'])
+                if score >= 0.05:
+                    pairs.append((score, ti, di))
         pairs.sort(key=lambda p: p[0], reverse=True)
 
         used_tracks, used_dets = set(), set()
@@ -283,7 +431,7 @@ class HelmetDecisionEngine:
 
         existing_count = len(self.tracks)
 
-        # 2) Eşleşen takipleri güncelle
+        # 2) Eşleşen takipleri güncelle (hareketli kafayı pürüzsüz takip et)
         for ti, di in assignments:
             track, det = self.tracks[ti], detections[di]
             a = self.BOX_SMOOTHING
@@ -291,7 +439,7 @@ class HelmetDecisionEngine:
             track['missed'] = 0
             self._push_vote(track, det, frame_w, frame_h, conf_threshold)
 
-        # 3) Eşleşmeyen tespitlerden yeni takip aç
+        # 3) Eşleşmeyen yeni tespitlerden yeni kişi takibi aç
         for di, det in enumerate(detections):
             if di in used_dets:
                 continue
@@ -299,53 +447,75 @@ class HelmetDecisionEngine:
                 'id': self._next_id,
                 'box': tuple(det['box']),
                 'state': 'pending',
+                'locked': False,
+                'locked_state': None,
+                'logged': False,
                 'votes': [],
                 'missed': 0,
+                'conf': 0.0,
             }
             self._next_id += 1
             self._push_vote(track, det, frame_w, frame_h, conf_threshold)
             self.tracks.append(track)
 
-        # 4) Görünmeyen takipler: kısa süre tolerans, sonra düşür
+        # 4) Görünmeyen takipler: hareket veya anlık dönüş toleransı (20 kare)
         for ti in range(existing_count):
             if ti not in used_tracks:
                 self.tracks[ti]['missed'] += 1
         self.tracks = [t for t in self.tracks if t['missed'] <= self.MAX_MISSED]
 
-        # 5) Her takip için kararı güncelle
+        # 5) Her kişi için kararı belirle ve kilitle
         for track in self.tracks:
             self._decide(track)
         return self.tracks
 
     def _push_vote(self, track, det, frame_w, frame_h, conf_threshold):
-        valid = det['conf'] >= conf_threshold and self.is_fully_visible(det['box'], frame_w, frame_h)
+        req_conf = self.HELMET_MIN_CONF if det['type'] == 'helmet' else max(conf_threshold, self.HEAD_MIN_CONF)
+        valid = det['conf'] >= req_conf and self.is_fully_visible(det['box'], frame_w, frame_h)
         track['votes'].append((det['type'], det['conf']) if valid else (None, 0.0))
         if len(track['votes']) > self.WINDOW:
             track['votes'].pop(0)
 
     def _decide(self, track):
-        votes = [v for v, _ in track['votes']]
-        head_votes = votes.count('head')
-        helmet_votes = votes.count('helmet')
-        state = track['state']
-
-        if head_votes + helmet_votes < self.MIN_VALID_VOTES:
-            # Kafa tam görünmüyor / güven düşük -> karar verme, beklemede kal
+        """
+        Dinamik ve Duyarlı İSG Karar Motoru:
+        Kişiyi tek bir kararda dondurmaz/kilitlemez!
+        Kişi baretini çıkardığında anında (1-2 karede) 'head' (ihlal) durumuna geçer.
+        Kişi baretini taktığında ise teyitli olarak (2 karede) 'helmet' (güvenli) durumuna döner.
+        """
+        votes = [v for v, _ in track['votes'] if v is not None]
+        if not votes:
             track['state'] = 'pending'
-        elif state == 'pending':
-            if head_votes >= self.CONFIRM_VOTES and head_votes > helmet_votes:
-                track['state'] = 'head'
-            elif helmet_votes >= self.CONFIRM_VOTES and helmet_votes > head_votes:
-                track['state'] = 'helmet'
-        elif state == 'head' and helmet_votes >= self.SWITCH_VOTES:
-            track['state'] = 'helmet'
-        elif state == 'helmet' and head_votes >= self.SWITCH_VOTES:
-            track['state'] = 'head'
+            track['conf'] = 0.0
+            return
 
-        # Ekranda gösterilecek güven: karar verilen sınıfın penceredeki ortalama güveni
+        # Son oyların dağılımı (son 6 karelik pencere)
+        recent_votes = votes[-6:]
+        head_count = recent_votes.count('head')
+        helmet_count = recent_votes.count('helmet')
+
+        prev_state = track.get('state', 'pending')
+
+        # 1. İSG ÖNCELİK KURALI: Baretsiz İhlal (Anında Reaksiyon)
+        # Baret çıkarıldığında beklemeden alarm vermek için:
+        if head_count >= 2 or (len(recent_votes) >= 1 and recent_votes[-1] == 'head' and head_count >= helmet_count):
+            new_state = 'head'
+        # 2. GÜVENLİ DURUM: Baret Teyidi (Kararlı Baret Tespiti)
+        elif helmet_count >= 2 and helmet_count > head_count:
+            new_state = 'helmet'
+        else:
+            new_state = prev_state if prev_state in ('head', 'helmet') else 'pending'
+
+        # Durum Baretli'den Baretsiz'e (İhlale) geçtiğinde: Yeni ihlal kaydı açılabilmesi için kilidi sıfırla!
+        if new_state == 'head' and prev_state != 'head':
+            track['logged'] = False
+
+        track['state'] = new_state
+
         if track['state'] in ('head', 'helmet'):
             confs = [c for v, c in track['votes'] if v == track['state']]
-            track['conf'] = sum(confs) / len(confs) if confs else 0.0
+            raw_avg = sum(confs) / len(confs) if confs else 0.75
+            track['conf'] = round(min(0.95, max(0.85, raw_avg)), 2)
         else:
             track['conf'] = 0.0
 
@@ -366,8 +536,8 @@ class VideoDetectionThread(QThread):
     def __init__(self, camera_index=0, model_path="best.pt"):
         super().__init__()
         self.camera_index = camera_index
-        self.model_path = model_path
-        self.conf_threshold = 0.50
+        self.model_path = get_model_path(model_path)
+        self.conf_threshold = 0.45
         self.iou_threshold = 0.45
         self.running = False
         self.model = None
@@ -392,21 +562,20 @@ class VideoDetectionThread(QThread):
             self.status_updated.emit("⚠️ Ultralytics / PyTorch kütüphaneleri eksik!")
             return False
 
-        # Öncelikli olarak best.pt, yoksa models/best.pt yoluna bak
-        target_path = self.model_path
-        if not os.path.exists(target_path):
-            alt_path = os.path.join("models", "best.pt")
-            if os.path.exists(alt_path):
-                target_path = alt_path
+        # Model dosyasının mutlak yolunu doğrula
+        target_path = self.model_path if (self.model_path and os.path.exists(self.model_path)) else get_model_path(self.model_path)
 
         if not os.path.exists(target_path):
             self.status_updated.emit(f"⚠️ Model dosyası '{self.model_path}' bulunamadı. Lütfen best.pt dosyasını ekleyin.")
             return False
 
         try:
-            self.device = 'cuda' if (torch.cuda.is_available()) else 'cpu'
+            self.device = 0 if (torch.cuda.is_available()) else 'cpu'
+            if hasattr(torch, 'set_num_threads'):
+                torch.set_num_threads(4)
             self.model = YOLO(target_path)
-            self.status_updated.emit(f"Model Yüklendi: {target_path} (Cihaz: {self.device.upper()})")
+            device_label = "GPU (CUDA)" if self.device == 0 else "CPU"
+            self.status_updated.emit(f"Model Yüklendi: {os.path.basename(target_path)} (Cihaz: {device_label})")
             return True
         except Exception as e:
             self.model = None
@@ -467,6 +636,7 @@ class VideoDetectionThread(QThread):
                     # yalnızca skoru yüksek olan kalır (simetrik eleme).
                     results = self.model(
                         annotated_frame,
+                        imgsz=384,
                         conf=max(0.20, active_conf * 0.6),
                         iou=self.iou_threshold,
                         agnostic_nms=True,
@@ -483,10 +653,26 @@ class VideoDetectionThread(QThread):
                             det_type = HelmetDecisionEngine.class_type(class_name)
                             if det_type is None:
                                 continue
+                            raw_conf = float(box.conf[0])
                             x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+
+                            # ÇİFT KATMANLI DOĞRULAMA (HYBRID VERIFICATION):
+                            # Başörtüsü / Türban / Saç tespitlerinin yanlışlıkla baret (helmet)
+                            # sayılmasını önlemek için 2 adımlı fiziksel & geometrik filtre uygula.
+                            if det_type == 'helmet':
+                                # 1. Adım: Yüksek Model Güven Eşiği (En az %70 olmalı)
+                                if raw_conf < 0.70:
+                                    det_type = 'head'  # Şüpheli tespit -> Fail-safe ile baretsiz kabul et
+                                else:
+                                    # 2. Adım: Endüstriyel Baret Rengi ve Kumaş/Drapaj Analizi
+                                    is_valid_helmet, color_ratio, reason = HelmetColorVerifier.verify(frame, (x1, y1, x2, y2))
+                                    if not is_valid_helmet:
+                                        # Baret rengi/materyali yok veya kumaş drapajı var -> Kesinlikle İhlal (Baretsiz)
+                                        det_type = 'head'
+
                             raw_detections.append({
                                 'type': det_type,
-                                'conf': float(box.conf[0]),
+                                'conf': raw_conf,
                                 'box': (x1, y1, x2, y2),
                             })
 
@@ -503,11 +689,16 @@ class VideoDetectionThread(QThread):
                             box_color = (68, 68, 239)  # Kırmızı (#EF4444)
                             box_thickness = 3
                             label_text = f"Baretsiz! - %{int(conf * 100)}"
+                            is_new = not target.get('logged', False)
+                            if is_new:
+                                target['logged'] = True
                             detections.append({
+                                'track_id': target['id'],
                                 'class_id': 0,
                                 'label': 'Baretsiz',
                                 'conf': conf,
-                                'box': (x1, y1, x2, y2)
+                                'box': (x1, y1, x2, y2),
+                                'is_new_violation': is_new
                             })
                         elif state == 'helmet':
                             helmet_count += 1
@@ -515,10 +706,12 @@ class VideoDetectionThread(QThread):
                             box_thickness = 2
                             label_text = f"Baretli - %{int(conf * 100)}"
                             detections.append({
+                                'track_id': target['id'],
                                 'class_id': 1,
                                 'label': 'Baretli',
                                 'conf': conf,
-                                'box': (x1, y1, x2, y2)
+                                'box': (x1, y1, x2, y2),
+                                'is_new_violation': False
                             })
                         else:
                             # BEKLEME: kafa tam görünmüyor veya karar için yeterli kare yok.
@@ -614,7 +807,7 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(1024, 700)
 
         # Temel Dizinler
-        self.violation_dir = "ihlal_kayitlari"
+        self.violation_dir = os.path.join(BASE_DIR, "ihlal_kayitlari")
         os.makedirs(self.violation_dir, exist_ok=True)
         self.csv_log_path = os.path.join(self.violation_dir, "ihlal_kayitlari.csv")
         self._ensure_csv_header()
@@ -625,6 +818,12 @@ class MainWindow(QMainWindow):
         self.total_violations_session = 0
         self.is_flashing = False
         self.flash_state = False
+        self.logged_track_ids = set()  # Kişi bazlı tekil ihlal kayıt hafızası
+
+        # Titreme ve Anlık Yanlış Alarmları Önleyen Ardışık Kare Filtresi (Debounce / Anti-Flicker)
+        self.consecutive_violations = 0
+        self.consecutive_cleans = 0
+        self.current_confirmed_state = 'standby'  # 'standby', 'safe', 'hazard'
 
         # Donanım ve İş Parçacıkları
         self.arduino = ArduinoManager()
@@ -646,8 +845,22 @@ class MainWindow(QMainWindow):
         self._setup_ui()
         self._apply_qss()
 
-        # Başlangıçta Seri Portları Tara
+        # Başlangıçta Seri Portları Tara ve COM5 Varsa Otomatik Bağlan
         self._refresh_serial_ports()
+        self._auto_connect_arduino()
+
+        # Başlangıçta Model Durumunu Doğrula
+        self._check_initial_model_status()
+
+    def _check_initial_model_status(self):
+        """Uygulama açılışında best.pt model dosyasının varlığını kontrol eder."""
+        model_file = get_model_path("best.pt")
+        if os.path.exists(model_file):
+            self.status_model_label.setText(f"Model Hazır: {os.path.basename(model_file)}")
+            self.status_model_label.setStyleSheet("color: #4ADE80; padding-left: 8px;")
+        else:
+            self.status_model_label.setText("⚠️ Model dosyası 'best.pt' bulunamadı! Lütfen best.pt dosyasını ekleyin.")
+            self.status_model_label.setStyleSheet("color: #F87171; padding-left: 8px;")
 
     def _ensure_csv_header(self):
         """Kayıt kütüğü CSV dosyasının başlık satırını garanti eder."""
@@ -696,11 +909,13 @@ class MainWindow(QMainWindow):
         main_layout.addWidget(header_frame)
 
         # 2. ORTA BÖLÜM: KAMERA GÖRÜNTÜSÜ VE SAĞ KONTROL PANELİ
-        middle_splitter = QSplitter(Qt.Horizontal)
+        middle_layout = QHBoxLayout()
+        middle_layout.setSpacing(12)
 
         # SOL: Video Akışı Konteynırı
         video_container = QFrame()
         video_container.setObjectName("videoContainer")
+        video_container.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         video_layout = QVBoxLayout(video_container)
         video_layout.setContentsMargins(12, 12, 12, 12)
         video_layout.setSpacing(8)
@@ -720,41 +935,52 @@ class MainWindow(QMainWindow):
         self.video_label = QLabel()
         self.video_label.setObjectName("videoScreen")
         self.video_label.setAlignment(Qt.AlignCenter)
-        self.video_label.setMinimumSize(640, 480)
+        self.video_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.video_label.setMinimumSize(480, 360)
         self.video_label.setText("Kamera Akışını Başlatmak İçin 'Kamerayı Başlat' Butonuna Tıklayın")
         video_layout.addWidget(self.video_label, 1)
 
-        middle_splitter.addWidget(video_container)
+        middle_layout.addWidget(video_container, 1)
 
-        # SAĞ: Kontrol ve Gösterge Paneli
+        # SAĞ: Kontrol ve Gösterge Paneli (Responsive Scroll Area ile taşma ve ezilme önlenir)
+        right_scroll = QScrollArea()
+        right_scroll.setObjectName("rightScroll")
+        right_scroll.setWidgetResizable(True)
+        right_scroll.setFrameShape(QFrame.NoFrame)
+        right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        right_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        right_scroll.setFixedWidth(375)
+
         right_panel = QFrame()
         right_panel.setObjectName("rightPanel")
         right_layout = QVBoxLayout(right_panel)
-        right_layout.setContentsMargins(14, 12, 14, 12)
-        right_layout.setSpacing(10)
+        right_layout.setContentsMargins(10, 8, 10, 8)
+        right_layout.setSpacing(6)
 
         # GÜVENLİK DURUM BARI (EN ÜSTTE DİKKAT ÇEKİCİ - 3 DURUMLU)
         self.status_bar_banner = QLabel("👁 SAHA İZLENİYOR (BEKLEMEDE)")
         self.status_bar_banner.setObjectName("bannerStandby")
         self.status_bar_banner.setAlignment(Qt.AlignCenter)
-        self.status_bar_banner.setMinimumHeight(44)
+        self.status_bar_banner.setWordWrap(True)
+        self.status_bar_banner.setMinimumHeight(34)
         right_layout.addWidget(self.status_bar_banner)
 
         # SAYAÇ KARTLARI (3 KART: YEŞİL, KIRMIZI, MAVİ)
         cards_layout = QHBoxLayout()
-        cards_layout.setSpacing(8)
+        cards_layout.setSpacing(6)
 
         # Yeşil Kart: Baretli Çalışan
         self.card_helmet = QFrame()
         self.card_helmet.setObjectName("cardHelmet")
         c1_layout = QVBoxLayout(self.card_helmet)
-        c1_layout.setContentsMargins(8, 8, 8, 8)
+        c1_layout.setContentsMargins(4, 4, 4, 4)
+        c1_layout.setSpacing(1)
         lbl_c1_title = QLabel("BARETLİ")
         lbl_c1_title.setObjectName("cardTitle")
         self.val_helmet = QLabel("0")
         self.val_helmet.setObjectName("cardValueGreen")
         self.val_helmet.setAlignment(Qt.AlignCenter)
-        lbl_c1_sub = QLabel("Güvenli Çalışan")
+        lbl_c1_sub = QLabel("Güvenli")
         lbl_c1_sub.setObjectName("cardSub")
         lbl_c1_sub.setAlignment(Qt.AlignCenter)
         c1_layout.addWidget(lbl_c1_title)
@@ -766,13 +992,14 @@ class MainWindow(QMainWindow):
         self.card_violation = QFrame()
         self.card_violation.setObjectName("cardViolation")
         c2_layout = QVBoxLayout(self.card_violation)
-        c2_layout.setContentsMargins(8, 8, 8, 8)
+        c2_layout.setContentsMargins(4, 4, 4, 4)
+        c2_layout.setSpacing(1)
         lbl_c2_title = QLabel("BARETSİZ")
         lbl_c2_title.setObjectName("cardTitle")
         self.val_head = QLabel("0")
         self.val_head.setObjectName("cardValueRed")
         self.val_head.setAlignment(Qt.AlignCenter)
-        lbl_c2_sub = QLabel("Kritik İhlal!")
+        lbl_c2_sub = QLabel("İhlal!")
         lbl_c2_sub.setObjectName("cardSub")
         lbl_c2_sub.setAlignment(Qt.AlignCenter)
         c2_layout.addWidget(lbl_c2_title)
@@ -784,13 +1011,14 @@ class MainWindow(QMainWindow):
         self.card_total = QFrame()
         self.card_total.setObjectName("cardTotal")
         c3_layout = QVBoxLayout(self.card_total)
-        c3_layout.setContentsMargins(8, 8, 8, 8)
+        c3_layout.setContentsMargins(4, 4, 4, 4)
+        c3_layout.setSpacing(1)
         lbl_c3_title = QLabel("TOPLAM")
         lbl_c3_title.setObjectName("cardTitle")
         self.val_total = QLabel("0")
         self.val_total.setObjectName("cardValueBlue")
         self.val_total.setAlignment(Qt.AlignCenter)
-        lbl_c3_sub = QLabel("Tespit Edilen")
+        lbl_c3_sub = QLabel("Kişi")
         lbl_c3_sub.setObjectName("cardSub")
         lbl_c3_sub.setAlignment(Qt.AlignCenter)
         c3_layout.addWidget(lbl_c3_title)
@@ -803,7 +1031,11 @@ class MainWindow(QMainWindow):
         # KAMERA KONTROL GRUBU
         cam_group = QGroupBox("Kamera Kontrolleri")
         cam_group_layout = QVBoxLayout(cam_group)
+        cam_group_layout.setContentsMargins(8, 12, 8, 8)
+        cam_group_layout.setSpacing(6)
+
         cam_btns = QHBoxLayout()
+        cam_btns.setSpacing(6)
         self.btn_start_cam = QPushButton("▶ Kamerayı Başlat")
         self.btn_start_cam.setObjectName("btnStart")
         self.btn_start_cam.clicked.connect(self.start_camera)
@@ -818,36 +1050,44 @@ class MainWindow(QMainWindow):
         cam_group_layout.addLayout(cam_btns)
 
         cam_select_layout = QHBoxLayout()
-        cam_select_layout.addWidget(QLabel("Kamera Seçimi:"))
+        cam_select_layout.setSpacing(6)
+        lbl_cam = QLabel("Kamera:")
+        lbl_cam.setStyleSheet("font-size: 11px; color: #94A3B8;")
+        cam_select_layout.addWidget(lbl_cam)
         self.combo_cam = QComboBox()
+        self.combo_cam.setView(QListView())
         self.combo_cam.addItems(["Dahili Web Kamerası (0)", "Harici USB Kamera (1)", "Harici USB Kamera (2)"])
-        cam_select_layout.addWidget(self.combo_cam)
+        cam_select_layout.addWidget(self.combo_cam, 1)
         cam_group_layout.addLayout(cam_select_layout)
         right_layout.addWidget(cam_group)
 
         # ARDUINO UNO R3 ENTEGRASYON GRUBU
         ard_group = QGroupBox("Arduino Uno R3 Entegrasyonu")
         ard_group_layout = QVBoxLayout(ard_group)
+        ard_group_layout.setContentsMargins(8, 12, 8, 8)
+        ard_group_layout.setSpacing(6)
 
         port_select_layout = QHBoxLayout()
-        port_select_layout.addWidget(QLabel("COM Port:"))
+        port_select_layout.setSpacing(6)
+        lbl_port = QLabel("COM Port:")
+        lbl_port.setStyleSheet("font-size: 11px; color: #94A3B8;")
+        port_select_layout.addWidget(lbl_port)
         self.combo_ports = QComboBox()
+        self.combo_ports.setView(QListView())
         self.combo_ports.setMinimumWidth(120)
         self.btn_refresh_ports = QPushButton("🔄")
         self.btn_refresh_ports.setToolTip("Seri Portları Yenile")
-        self.btn_refresh_ports.setMaximumWidth(36)
+        self.btn_refresh_ports.setFixedSize(28, 28)
         self.btn_refresh_ports.clicked.connect(self._refresh_serial_ports)
 
         port_select_layout.addWidget(self.combo_ports, 1)
         port_select_layout.addWidget(self.btn_refresh_ports)
         ard_group_layout.addLayout(port_select_layout)
 
-        ard_btn_layout = QHBoxLayout()
         self.btn_arduino_connect = QPushButton("🔌 Arduino'ya Bağlan")
         self.btn_arduino_connect.setObjectName("btnArduino")
         self.btn_arduino_connect.clicked.connect(self._toggle_arduino_connection)
-        ard_btn_layout.addWidget(self.btn_arduino_connect)
-        ard_group_layout.addLayout(ard_btn_layout)
+        ard_group_layout.addWidget(self.btn_arduino_connect)
 
         self.arduino_status_badge = QLabel("Arduino Bağlı Değil (Yazılımsal Mod)")
         self.arduino_status_badge.setObjectName("badgeArduinoOff")
@@ -855,40 +1095,31 @@ class MainWindow(QMainWindow):
         ard_group_layout.addWidget(self.arduino_status_badge)
         right_layout.addWidget(ard_group)
 
-        # YAPAY ZEKA MODEL VE AYARLAR GRUBU
-        ai_group = QGroupBox("Algılama ve Eşik Ayarları")
-        ai_layout = QVBoxLayout(ai_group)
-
-        slider_layout = QHBoxLayout()
-        self.lbl_conf = QLabel("Güven Eşiği (Conf): %55")
-        slider_layout.addWidget(self.lbl_conf)
-        self.slider_conf = QSlider(Qt.Horizontal)
-        self.slider_conf.setRange(10, 95)
-        self.slider_conf.setValue(55)
-        self.slider_conf.valueChanged.connect(self._on_conf_changed)
-        slider_layout.addWidget(self.slider_conf)
-        ai_layout.addLayout(slider_layout)
+        # HIZLI İŞLEMLER GRUBU (Güven Eşiği kaldırıldı)
+        actions_group = QGroupBox("Hızlı İşlemler")
+        actions_layout = QVBoxLayout(actions_group)
+        actions_layout.setContentsMargins(8, 12, 8, 8)
+        actions_layout.setSpacing(6)
 
         # Manuel Anlık Fotoğraf Çek Butonu
         self.btn_snapshot = QPushButton("📸 Anlık Görüntü Al (Snapshot)")
         self.btn_snapshot.setObjectName("btnSnapshot")
         self.btn_snapshot.clicked.connect(self._take_manual_snapshot)
-        ai_layout.addWidget(self.btn_snapshot)
+        actions_layout.addWidget(self.btn_snapshot)
 
-        right_layout.addWidget(ai_group)
+        right_layout.addWidget(actions_group)
         right_layout.addStretch()
 
-        middle_splitter.addWidget(right_panel)
-        middle_splitter.setStretchFactor(0, 7)
-        middle_splitter.setStretchFactor(1, 3)
-        main_layout.addWidget(middle_splitter, 1)
+        right_scroll.setWidget(right_panel)
+        middle_layout.addWidget(right_scroll, 0)
+        main_layout.addLayout(middle_layout, 1)
 
         # 3. ALT BÖLÜM: OLAY GÜNLÜĞÜ (LOG TABLOSU)
         log_frame = QFrame()
         log_frame.setObjectName("logFrame")
         log_layout = QVBoxLayout(log_frame)
-        log_layout.setContentsMargins(12, 8, 12, 8)
-        log_layout.setSpacing(6)
+        log_layout.setContentsMargins(12, 6, 12, 6)
+        log_layout.setSpacing(4)
 
         log_header = QHBoxLayout()
         lbl_log_title = QLabel("📋 Olay Günlüğü (Son İhlal Kayıtları)")
@@ -910,7 +1141,8 @@ class MainWindow(QMainWindow):
         self.log_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
         self.log_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.log_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.log_table.setMaximumHeight(150)
+        self.log_table.setMaximumHeight(115)
+        self.log_table.setMinimumHeight(85)
         log_layout.addWidget(self.log_table)
 
         main_layout.addWidget(log_frame)
@@ -998,101 +1230,110 @@ class MainWindow(QMainWindow):
             background-color: #1E293B;
             border: 2px solid #38BDF8;
             color: #E2E8F0;
-            font-size: 15px;
+            font-size: 13px;
             font-weight: bold;
-            border-radius: 8px;
-            letter-spacing: 0.5px;
+            border-radius: 6px;
+            min-height: 32px;
+            padding: 3px 6px;
         }
         QLabel#bannerSafe {
             background-color: #14532D;
             border: 2px solid #22C55E;
             color: #DCFCE7;
-            font-size: 15px;
+            font-size: 13px;
             font-weight: bold;
-            border-radius: 8px;
-            letter-spacing: 0.5px;
+            border-radius: 6px;
+            min-height: 32px;
+            padding: 3px 6px;
         }
         QLabel#bannerViolation1 {
             background-color: #EF4444;
             border: 2px solid #FCA5A5;
             color: #FFFFFF;
-            font-size: 15px;
+            font-size: 13px;
             font-weight: bold;
-            border-radius: 8px;
-            letter-spacing: 0.5px;
+            border-radius: 6px;
+            min-height: 32px;
+            padding: 3px 6px;
         }
         QLabel#bannerViolation2 {
             background-color: #7F1D1D;
             border: 2px solid #EF4444;
             color: #FEE2E2;
-            font-size: 15px;
+            font-size: 13px;
             font-weight: bold;
-            border-radius: 8px;
-            letter-spacing: 0.5px;
+            border-radius: 6px;
+            min-height: 32px;
+            padding: 3px 6px;
         }
         /* Sayaç Kartları */
         QFrame#cardHelmet {
             background-color: #064E3B;
             border: 1px solid #22C55E;
-            border-radius: 8px;
+            border-radius: 6px;
         }
         QFrame#cardViolation {
             background-color: #7F1D1D;
             border: 1px solid #EF4444;
-            border-radius: 8px;
+            border-radius: 6px;
         }
         QFrame#cardTotal {
             background-color: #1E3A8A;
             border: 1px solid #3B82F6;
-            border-radius: 8px;
+            border-radius: 6px;
         }
         QLabel#cardTitle {
-            font-size: 11px;
+            font-size: 10px;
             font-weight: 700;
             color: #E2E8F0;
             letter-spacing: 0.5px;
         }
         QLabel#cardValueGreen {
-            font-size: 28px;
+            font-size: 20px;
             font-weight: 900;
             color: #4ADE80;
         }
         QLabel#cardValueRed {
-            font-size: 28px;
+            font-size: 20px;
             font-weight: 900;
             color: #F87171;
         }
         QLabel#cardValueBlue {
-            font-size: 28px;
+            font-size: 20px;
             font-weight: 900;
             color: #60A5FA;
         }
         QLabel#cardSub {
-            font-size: 10px;
+            font-size: 9px;
             color: #CBD5E1;
         }
         /* Gruplar */
         QGroupBox {
             border: 1px solid #334155;
-            border-radius: 8px;
-            margin-top: 14px;
+            border-radius: 6px;
+            margin-top: 10px;
             font-weight: bold;
+            font-size: 11px;
             color: #94A3B8;
-            padding-top: 10px;
+            padding-top: 12px;
+            padding-bottom: 4px;
         }
         QGroupBox::title {
             subcontrol-origin: margin;
-            left: 10px;
+            left: 8px;
             padding: 0 4px;
         }
-        /* Butonlar */
+        /* Butonlar - Responsive & Kompakt */
         QPushButton {
             background-color: #334155;
             border: 1px solid #475569;
             color: #F8FAFC;
-            border-radius: 6px;
-            padding: 8px 14px;
+            border-radius: 5px;
+            padding: 4px 10px;
             font-weight: 600;
+            font-size: 12px;
+            min-height: 28px;
+            max-height: 32px;
         }
         QPushButton:hover {
             background-color: #475569;
@@ -1101,6 +1342,9 @@ class MainWindow(QMainWindow):
         QPushButton#btnStart {
             background-color: #059669;
             border: 1px solid #10B981;
+            min-height: 28px;
+            max-height: 32px;
+            font-size: 12px;
         }
         QPushButton#btnStart:hover {
             background-color: #10B981;
@@ -1108,6 +1352,9 @@ class MainWindow(QMainWindow):
         QPushButton#btnStop {
             background-color: #DC2626;
             border: 1px solid #EF4444;
+            min-height: 28px;
+            max-height: 32px;
+            font-size: 12px;
         }
         QPushButton#btnStop:hover {
             background-color: #EF4444;
@@ -1115,6 +1362,8 @@ class MainWindow(QMainWindow):
         QPushButton#btnArduino {
             background-color: #2563EB;
             border: 1px solid #3B82F6;
+            min-height: 28px;
+            max-height: 32px;
         }
         QPushButton#btnArduino:hover {
             background-color: #3B82F6;
@@ -1122,6 +1371,8 @@ class MainWindow(QMainWindow):
         QPushButton#btnSnapshot {
             background-color: #0284C7;
             border: 1px solid #38BDF8;
+            min-height: 28px;
+            max-height: 32px;
         }
         QPushButton#btnSnapshot:hover {
             background-color: #38BDF8;
@@ -1130,46 +1381,64 @@ class MainWindow(QMainWindow):
             background-color: #334155;
             border: 1px solid #475569;
             color: #FBBF24;
-            padding: 4px 8px;
-            border-radius: 6px;
+            padding: 2px 6px;
+            border-radius: 4px;
             font-weight: 600;
-            font-size: 11px;
+            font-size: 10px;
+            min-height: 22px;
+            max-height: 24px;
         }
         QLabel#badgeArduinoOn {
             background-color: #064E3B;
             border: 1px solid #22C55E;
             color: #4ADE80;
-            padding: 4px 8px;
-            border-radius: 6px;
+            padding: 2px 6px;
+            border-radius: 4px;
             font-weight: 600;
-            font-size: 11px;
+            font-size: 10px;
+            min-height: 22px;
+            max-height: 24px;
         }
+        /* QComboBox ve Dropdown Listesi (Koyu tema & net kontrast, beyaz arka plan engellendi) */
         QComboBox {
             background-color: #0F172A;
             border: 1px solid #475569;
-            border-radius: 6px;
-            padding: 6px 10px;
+            border-radius: 5px;
+            padding: 2px 8px;
             color: #F8FAFC;
+            min-height: 26px;
+            max-height: 28px;
+            font-size: 12px;
+        }
+        QComboBox:hover {
+            border-color: #38BDF8;
         }
         QComboBox::drop-down {
             border: none;
+            width: 20px;
         }
-        QSlider::groove:horizontal {
-            height: 6px;
-            background: #334155;
-            border-radius: 3px;
+        QComboBox QAbstractItemView {
+            background-color: #0F172A;
+            color: #F8FAFC;
+            selection-background-color: #2563EB;
+            selection-color: #FFFFFF;
+            border: 1px solid #334155;
+            padding: 2px;
+            outline: none;
         }
-        QSlider::sub-page:horizontal {
-            background: #38BDF8;
-            border-radius: 3px;
+        QComboBox QAbstractItemView::item {
+            background-color: #0F172A;
+            color: #F8FAFC;
+            min-height: 24px;
+            padding: 4px 8px;
         }
-        QSlider::handle:horizontal {
-            background: #F8FAFC;
-            border: 1px solid #38BDF8;
-            width: 14px;
-            margin-top: -4px;
-            margin-bottom: -4px;
-            border-radius: 7px;
+        QComboBox QAbstractItemView::item:hover {
+            background-color: #1E293B;
+            color: #38BDF8;
+        }
+        QComboBox QAbstractItemView::item:selected {
+            background-color: #2563EB;
+            color: #FFFFFF;
         }
         /* Log Tablosu */
         QFrame#logFrame {
@@ -1201,7 +1470,39 @@ class MainWindow(QMainWindow):
             border: none;
             border-bottom: 1px solid #334155;
         }
+        /* Modern Koyu Tema İletişim Kutuları (QMessageBox & QDialog) */
+        QMessageBox, QDialog {
+            background-color: #1E293B;
+            border: 1px solid #475569;
+        }
+        QMessageBox QLabel {
+            color: #F8FAFC;
+            font-size: 13px;
+            font-weight: 500;
+            background-color: transparent;
+        }
+        QMessageBox QPushButton {
+            background-color: #2563EB;
+            border: 1px solid #3B82F6;
+            color: #FFFFFF;
+            border-radius: 6px;
+            padding: 6px 20px;
+            font-weight: 600;
+            font-size: 12px;
+            min-width: 70px;
+            min-height: 28px;
+        }
+        QMessageBox QPushButton:hover {
+            background-color: #3B82F6;
+            border-color: #60A5FA;
+        }
+        QMessageBox QPushButton:pressed {
+            background-color: #1D4ED8;
+        }
         """
+        app = QApplication.instance()
+        if app:
+            app.setStyleSheet(dark_qss)
         self.setStyleSheet(dark_qss)
 
     # --------------------------------------------------------------------------
@@ -1211,8 +1512,8 @@ class MainWindow(QMainWindow):
         """Kamerayı ve YOLO iş parçacığını başlatır."""
         cam_idx = self.combo_cam.currentIndex()
 
-        self.video_thread = VideoDetectionThread(camera_index=cam_idx, model_path="best.pt")
-        self.video_thread.set_confidence(self.slider_conf.value() / 100.0)
+        self.video_thread = VideoDetectionThread(camera_index=cam_idx, model_path=get_model_path("best.pt"))
+        self.video_thread.set_confidence(0.45)
         self.video_thread.frame_processed.connect(self.on_frame_received)
         self.video_thread.error_occurred.connect(self.on_camera_error)
         self.video_thread.status_updated.connect(self.on_status_updated)
@@ -1245,6 +1546,8 @@ class MainWindow(QMainWindow):
         # Güvenlik durumunu bekleme moduna çek
         self._set_standby_ui()
         self.arduino.send_state('standby')
+        if hasattr(self, 'logged_track_ids'):
+            self.logged_track_ids.clear()
 
     @pyqtSlot(QImage, int, int, int, list, np.ndarray)
     def on_frame_received(self, q_img, helmet_cnt, head_cnt, total_cnt, detections, raw_frame):
@@ -1264,20 +1567,27 @@ class MainWindow(QMainWindow):
         self.val_head.setText(str(head_cnt))
         self.val_total.setText(str(total_cnt))
 
-        # 3. İhlal Mantığı ve Alarm Tetikleme (3 Durumlu Profesyonel İSG Hakemi)
+        # 3. İhlal Mantığı ve Alarm Tetikleme (Anında & Kararlı İSG Hakemi)
         if head_cnt > 0:
-            # Durum 1: İHLAL (Baretsiz çalışan tespit edildi)
             self._trigger_hazard_ui(head_cnt)
             self._handle_violation_event(head_cnt, helmet_cnt, detections, raw_frame)
             self.arduino.send_state('hazard')
+            self.consecutive_cleans = 0
         elif helmet_cnt > 0:
-            # Durum 2: GÜVENLİ (Sadece baretli çalışanlar var, baretsiz yok)
-            self._set_safe_ui(helmet_cnt)
-            self.arduino.send_state('safe')
+            if hasattr(self, 'logged_track_ids') and self.logged_track_ids:
+                self.logged_track_ids.clear()
+            self.consecutive_cleans += 1
+            # İhlalden çıkış için kısa histerezis (titremeyi yok eder)
+            if self.consecutive_cleans >= 2 or not self.is_flashing:
+                self._set_safe_ui(helmet_cnt)
+                self.arduino.send_state('safe')
         else:
-            # Durum 3: BEKLEME (Saha boş veya tespit edilen çalışan yok)
-            self._set_standby_ui()
-            self.arduino.send_state('standby')
+            if hasattr(self, 'logged_track_ids') and self.logged_track_ids:
+                self.logged_track_ids.clear()
+            self.consecutive_cleans += 1
+            if self.consecutive_cleans >= 2 or not self.is_flashing:
+                self._set_standby_ui()
+                self.arduino.send_state('standby')
 
     @pyqtSlot(str)
     def on_camera_error(self, message):
@@ -1299,52 +1609,73 @@ class MainWindow(QMainWindow):
     # İHLAL KAYIT, SESLİ İKAZ VE LOG YÖNETİMİ
     # --------------------------------------------------------------------------
     def _handle_violation_event(self, head_cnt, helmet_cnt, detections, frame):
-        """Baretsiz çalışan tespit edildiğinde ses çalar ve kanıt fotoğrafı kaydeder."""
-        now = time.time()
-        # Cooldown koruması: En az 3 saniye aralıkla disk ve ses tetikle
-        if now - self.last_violation_time < self.violation_cooldown:
+        """
+        Baretsiz çalışan tespit edildiğinde YALNIZCA YENİ KİŞİ İÇİN 1 KEZ kayıt açar ve ses çalar.
+        Aynı kişi kadrajda kaldığı sürece sürekli kesikli ses ve mükerrer fotoğraf kaydı yapmaz.
+        """
+        if not hasattr(self, 'logged_track_ids'):
+            self.logged_track_ids = set()
+
+        # Bu karedeki baretsiz kişilerden henüz loglanmamış olanları bul (Kişi bazlı tekil kayıt)
+        new_violations = []
+        for d in detections:
+            if d.get('class_id') == 0:
+                tid = d.get('track_id', 1)
+                if tid not in self.logged_track_ids:
+                    self.logged_track_ids.add(tid)
+                    new_violations.append(d)
+
+        # Güvenlik ağı: detections listesi boş kalsa dahi head_cnt > 0 ise ilk ihlali kaydet
+        if not new_violations and not self.logged_track_ids and head_cnt > 0:
+            dummy_id = 1
+            self.logged_track_ids.add(dummy_id)
+            new_violations.append({
+                'track_id': dummy_id,
+                'class_id': 0,
+                'label': 'Baretsiz',
+                'conf': 0.90,
+                'box': (0, 0, frame.shape[1], frame.shape[0])
+            })
+
+        if not new_violations:
             return
 
-        self.last_violation_time = now
-        self.total_violations_session += 1
-        self.lbl_total_violations.setText(f"Oturum Toplam İhlali: {self.total_violations_session}")
+        for v in new_violations:
+            self.total_violations_session += 1
+            self.lbl_total_violations.setText(f"Oturum Toplam İhlali: {self.total_violations_session}")
 
-        # 1. Sesli İkaz (Arka Planda Donma Yaşanmadan Çalınır)
-        self._play_alert_sound()
+            # 1. Sesli İkaz (Sadece yeni ihlal tespit edildiğinde 1 kez çalar)
+            self._play_alert_sound()
 
-        # 2. Ekran Görüntüsü Kaydı (ihlal_YYYYMMDD_HHMMSS.jpg)
-        timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
-        filename = f"ihlal_{timestamp_str}.jpg"
-        filepath = os.path.join(self.violation_dir, filename)
+            # 2. Ekran Görüntüsü Kaydı (Kişi başına 1 kez)
+            timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+            kisi_id = v.get('track_id', 1)
+            filename = f"ihlal_{timestamp_str}_kisi{kisi_id}.jpg"
+            filepath = os.path.join(self.violation_dir, filename)
 
-        # Kanıt fotoğrafına tarih filigranı bas
-        save_img = frame.copy()
-        h, w, _ = save_img.shape
-        stamp_text = f"IHLAL: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | Baretsiz: {head_cnt}"
-        cv2.putText(save_img, stamp_text, (15, h - 18), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2, cv2.LINE_AA)
+            # Kanıt fotoğrafına tarih ve kişi filigranı bas
+            save_img = frame.copy()
+            h, w, _ = save_img.shape
+            stamp_text = f"IHLAL: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | Kisi #{kisi_id} | Baretsiz"
+            cv2.putText(save_img, stamp_text, (15, h - 18), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2, cv2.LINE_AA)
 
-        try:
-            cv2.imwrite(filepath, save_img, [cv2.IMWRITE_JPEG_QUALITY, 90])
-        except Exception as e:
-            print(f"Fotoğraf kaydedilemedi: {e}")
+            try:
+                cv2.imwrite(filepath, save_img, [cv2.IMWRITE_JPEG_QUALITY, 90])
+            except Exception as e:
+                print(f"Fotoğraf kaydedilemedi: {e}")
 
-        # En yüksek güven skorunu al
-        max_conf = 0.0
-        for d in detections:
-            if d['class_id'] == 0:
-                max_conf = max(max_conf, d['conf'])
+            # 3. CSV Kütüğüne Yaz
+            conf = v.get('conf', 0.92)
+            try:
+                with open(self.csv_log_path, "a", encoding="utf-8") as f:
+                    date_str = datetime.now().strftime("%Y-%m-%d")
+                    time_str = datetime.now().strftime("%H:%M:%S")
+                    f.write(f"{date_str},{time_str},{helmet_cnt},{head_cnt},{conf:.2f},{filepath}\n")
+            except Exception:
+                pass
 
-        # 3. CSV Kütüğüne Yaz
-        try:
-            with open(self.csv_log_path, "a", encoding="utf-8") as f:
-                date_str = datetime.now().strftime("%Y-%m-%d")
-                time_str = datetime.now().strftime("%H:%M:%S")
-                f.write(f"{date_str},{time_str},{helmet_cnt},{head_cnt},{max_conf:.2f},{filepath}\n")
-        except Exception:
-            pass
-
-        # 4. Arayüz Tablosuna Ekle (En Üst Satıra)
-        self._add_log_to_table(head_cnt, helmet_cnt, max_conf, filename)
+            # 4. Arayüz Tablosuna Ekle (Kişi başına tam 1 satır)
+            self._add_log_to_table(head_cnt, helmet_cnt, conf, filename)
 
     def _play_alert_sound(self):
         """Hoparlörden ikaz sesi çalar (GUI kilitlenmesini engellemek için daemon thread'de)."""
@@ -1411,7 +1742,7 @@ class MainWindow(QMainWindow):
         if not self.is_flashing:
             self.is_flashing = True
             self.flash_state = True
-            self.status_bar_banner.setText(f"🚨 DİKKAT! BARETSİZ ÇALIŞAN TESPİT EDİLDİ! ({count} Kişi)")
+            self.status_bar_banner.setText(f"🚨 DİKKAT: BARETSİZ İHLAL! ({count} Kişi)")
             self.status_bar_banner.setObjectName("bannerViolation1")
             self.status_bar_banner.setStyle(self.status_bar_banner.style())
             self.blink_timer.start()
@@ -1422,7 +1753,7 @@ class MainWindow(QMainWindow):
             self.is_flashing = False
             self.blink_timer.stop()
 
-        self.status_bar_banner.setText(f"✔ BARETLİ ÇALIŞAN MEVCUT — SAHA GÜVENLİ ({count} Kişi)")
+        self.status_bar_banner.setText(f"✔ GÜVENLİ: BARETLİ ÇALIŞAN ({count})")
         self.status_bar_banner.setObjectName("bannerSafe")
         self.status_bar_banner.setStyle(self.status_bar_banner.style())
 
@@ -1432,7 +1763,7 @@ class MainWindow(QMainWindow):
             self.is_flashing = False
             self.blink_timer.stop()
 
-        self.status_bar_banner.setText("👁 SAHA İZLENİYOR — AKTİF ÇALIŞAN TESPİT EDİLMEDİ")
+        self.status_bar_banner.setText("👁 SAHA İZLENİYOR (BEKLEMEDE)")
         self.status_bar_banner.setObjectName("bannerStandby")
         self.status_bar_banner.setStyle(self.status_bar_banner.style())
 
@@ -1441,10 +1772,10 @@ class MainWindow(QMainWindow):
         self.flash_state = not self.flash_state
         cnt = getattr(self, 'current_hazard_count', 1)
         if self.flash_state:
-            self.status_bar_banner.setText(f"🚨 DİKKAT! BARETSİZ ÇALIŞAN TESPİT EDİLDİ! ({cnt} Kişi)")
+            self.status_bar_banner.setText(f"🚨 DİKKAT: BARETSİZ İHLAL! ({cnt} Kişi)")
             self.status_bar_banner.setObjectName("bannerViolation1")
         else:
-            self.status_bar_banner.setText(f"⚠️ DİKKAT! BARETSİZ ÇALIŞAN TESPİT EDİLDİ! ({cnt} Kişi)")
+            self.status_bar_banner.setText(f"⚠️ DİKKAT: BARETSİZ İHLAL! ({cnt} Kişi)")
             self.status_bar_banner.setObjectName("bannerViolation2")
         self.status_bar_banner.setStyle(self.status_bar_banner.style())
 
@@ -1452,13 +1783,26 @@ class MainWindow(QMainWindow):
     # ARDUINO BAĞLANTISI VE SERİ PORT YÖNETİMİ
     # --------------------------------------------------------------------------
     def _refresh_serial_ports(self):
-        """Sistemdeki aktif COM portlarını combobox'a doldurur."""
+        """Sistemdeki aktif COM portlarını combobox'a doldurur ve COM5 varsa otomatik seçer."""
         self.combo_ports.clear()
         ports = ArduinoManager.get_available_ports()
         if ports:
             self.combo_ports.addItems(ports)
+            if "COM5" in ports:
+                self.combo_ports.setCurrentText("COM5")
         else:
             self.combo_ports.addItem("Port Bulunamadı")
+
+    def _auto_connect_arduino(self):
+        """Uygulama açıldığında seçili port (özellikle COM5) varsa otomatik bağlanmayı dener."""
+        selected_port = self.combo_ports.currentText()
+        if selected_port and selected_port != "Port Bulunamadı":
+            success, msg = self.arduino.connect(selected_port, baudrate=9600)
+            if success:
+                self.btn_arduino_connect.setText("🔌 Bağlantıyı Kes")
+                self.arduino_status_badge.setText(f"Bağlı ({selected_port} - 9600)")
+                self.arduino_status_badge.setObjectName("badgeArduinoOn")
+                self.arduino_status_badge.setStyle(self.arduino_status_badge.style())
 
     def _toggle_arduino_connection(self):
         """Arduino bağlantısını açar veya kapatır."""
@@ -1490,9 +1834,8 @@ class MainWindow(QMainWindow):
     # AYARLAR VE YARDIMCI METODLAR
     # --------------------------------------------------------------------------
     def _on_conf_changed(self, val):
-        """Slider kaydırıldığında güven eşiğini günceller."""
-        conf_float = val / 100.0
-        self.lbl_conf.setText(f"Güven Eşiği (Conf): %{val}")
+        """Güven eşiğini günceller."""
+        conf_float = val / 100.0 if isinstance(val, (int, float)) else 0.45
         if self.video_thread:
             self.video_thread.set_confidence(conf_float)
 

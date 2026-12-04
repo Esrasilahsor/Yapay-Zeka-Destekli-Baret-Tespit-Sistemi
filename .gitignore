@@ -6,3 +6,12 @@ venv/
 
 # İhlal kayıtları ve çıktılar
 ihlal_kayitlari/
+
+# Ultralytics yerel ayar ve önbellek dosyaları (sistem dosyaları)
+.ultralytics/
+Ultralytics/
+
+# Sistem ve geçici dosyalar
+Thumbs.db
+.DS_Store
+~$*
