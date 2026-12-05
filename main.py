@@ -52,6 +52,8 @@ from PyQt5.QtWidgets import (
     QSizePolicy, QListView
 )
 
+from digital_twin import DigitalTwinWidget  # Sağ panel: kişilerin 2.5D dijital ikiz animasyonu
+
 
 # Çalışma dizininden bağımsız model konumu tespiti
 def get_model_path(model_path="best.pt"):
@@ -532,6 +534,7 @@ class VideoDetectionThread(QThread):
     error_occurred = pyqtSignal(str)
     status_updated = pyqtSignal(str)
     fps_measured = pyqtSignal(float)
+    twin_updated = pyqtSignal(list)   # Dijital ikiz paneli için tüm kişilerin (bekleme dahil) durumu
 
     def __init__(self, camera_index=0, model_path="best.pt"):
         super().__init__()
@@ -622,6 +625,7 @@ class VideoDetectionThread(QThread):
             helmet_count = 0
             head_count = 0
             detections = []
+            twin_people = []
 
             self.mutex.lock()
             active_conf = self.conf_threshold
@@ -683,6 +687,13 @@ class VideoDetectionThread(QThread):
                         x1, y1, x2, y2 = target['box']
                         conf = target['conf']
                         state = target['state']
+                        twin_people.append({
+                            'id': target['id'],
+                            'state': state if state in ('head', 'helmet') else 'pending',
+                            'box': (x1, y1, x2, y2),
+                            'frame_w': frame_w,
+                            'frame_h': frame_h,
+                        })
 
                         if state == 'head':
                             head_count += 1
@@ -771,6 +782,7 @@ class VideoDetectionThread(QThread):
                 detections,
                 annotated_frame
             )
+            self.twin_updated.emit(twin_people)
 
             # FPS Ölçümü
             fps_counter += 1
@@ -803,8 +815,8 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("🛡️ İSG Baret Tanıma ve Güvenlik Denetim Sistemi | Kontrol Paneli")
-        self.resize(1280, 820)
-        self.setMinimumSize(1024, 700)
+        self.resize(1600, 880)
+        self.setMinimumSize(1280, 720)
 
         # Temel Dizinler
         self.violation_dir = os.path.join(BASE_DIR, "ihlal_kayitlari")
@@ -1112,7 +1124,28 @@ class MainWindow(QMainWindow):
 
         right_scroll.setWidget(right_panel)
         middle_layout.addWidget(right_scroll, 0)
-        main_layout.addLayout(middle_layout, 1)
+
+        # SAYFA İKİYE BÖLÜNÜR: SOL = mevcut arayüz (kamera + kontroller), SAĞ = dijital ikiz animasyonu
+        left_area = QWidget()
+        left_area.setLayout(middle_layout)
+        middle_layout.setContentsMargins(0, 0, 0, 0)
+
+        twin_frame = QFrame()
+        twin_frame.setObjectName("videoContainer")
+        twin_layout = QVBoxLayout(twin_frame)
+        twin_layout.setContentsMargins(6, 6, 6, 6)
+        self.twin_widget = DigitalTwinWidget()
+        twin_layout.addWidget(self.twin_widget)
+
+        body_splitter = QSplitter(Qt.Horizontal)
+        body_splitter.setChildrenCollapsible(False)
+        body_splitter.setHandleWidth(8)
+        body_splitter.addWidget(left_area)
+        body_splitter.addWidget(twin_frame)
+        body_splitter.setStretchFactor(0, 3)
+        body_splitter.setStretchFactor(1, 2)
+        body_splitter.setSizes([980, 560])
+        main_layout.addWidget(body_splitter, 1)
 
         # 3. ALT BÖLÜM: OLAY GÜNLÜĞÜ (LOG TABLOSU)
         log_frame = QFrame()
@@ -1518,6 +1551,7 @@ class MainWindow(QMainWindow):
         self.video_thread.error_occurred.connect(self.on_camera_error)
         self.video_thread.status_updated.connect(self.on_status_updated)
         self.video_thread.fps_measured.connect(self.on_fps_measured)
+        self.video_thread.twin_updated.connect(self.twin_widget.update_people)
 
         self.video_thread.start()
 
@@ -1533,6 +1567,7 @@ class MainWindow(QMainWindow):
         if self.video_thread:
             self.video_thread.stop()
             self.video_thread = None
+        self.twin_widget.clear()
 
         self.btn_start_cam.setEnabled(True)
         self.btn_stop_cam.setEnabled(False)
