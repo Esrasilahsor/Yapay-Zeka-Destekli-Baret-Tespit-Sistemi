@@ -14,6 +14,7 @@ import queue
 # Proje ana dizini
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 os.environ["YOLO_CONFIG_DIR"] = os.path.join(BASE_DIR, ".ultralytics")
+os.environ.setdefault("CUDA_MODULE_LOADING", "LAZY")
 
 # Windows PyTorch DLL çakışmasını (WinError 1114) önlemek için torch ve ultralytics
 # kütüphaneleri PyQt5'ten önce hafızaya yüklenmelidir.
@@ -42,7 +43,7 @@ try:
 except Exception:
     HAS_SERIAL = False
 
-from PyQt5.QtCore import Qt, QThread, pyqtSignal, pyqtSlot, QTimer, QDateTime, QMutex
+from PyQt5.QtCore import Qt, QObject, QThread, pyqtSignal, pyqtSlot, QTimer, QDateTime, QMutex
 from PyQt5.QtGui import QImage, QPixmap, QFont, QColor
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QPushButton,
@@ -102,11 +103,19 @@ class ArduinoManager:
 
     @staticmethod
     def get_available_ports():
-        """Sistemdeki aktif seri portları (COM) listeler."""
+        """Sistemdeki aktif seri portları (COM) USB/Arduino öncelikli listeler."""
         if not HAS_SERIAL:
             return []
         try:
-            ports = serial.tools.list_ports.comports()
+            ports = list(serial.tools.list_ports.comports())
+            def _priority(p):
+                desc = f"{p.description} {p.hwid}".upper()
+                if any(k in desc for k in ("CH340", "ARDUINO", "USB-SERIAL", "USB SERIAL", "FTDI", "CP210")):
+                    return 0
+                if "BLUETOOTH" in desc or "BTHENUM" in desc:
+                    return 2
+                return 1
+            ports.sort(key=_priority)
             return [port.device for port in ports]
         except Exception:
             return []
@@ -262,46 +271,69 @@ class HelmetColorVerifier:
         # 5. Yeşil Baret (Çevre / Güvenlik uzmanı)
         m_green = (H >= 40) & (H <= 85) & (S >= 80) & (V >= 65)
 
-        # 6. Beyaz Baret (Yönetici / Ziyaretçi bareti - Yüksek lüminans, düşük doygunluk)
+        # 6. Beyaz Baret (Yönetici / Ziyaretçi bareti - İç mekan beyazına uyarlı, bej/krem eşarpları dışlar)
         b = crown[:, :, 0].astype(int)
         g = crown[:, :, 1].astype(int)
         r = crown[:, :, 2].astype(int)
         lum = (b + g + r) // 3
-        m_white = (S <= 42) & (V >= 180) & (lum >= 175)
+        m_white = (S <= 50) & (V >= 145) & (lum >= 140)
 
         m_colored_helmet = m_yellow | m_orange | m_red | m_blue | m_green
         colored_ratio = float(np.mean(m_colored_helmet))
         white_ratio = float(np.mean(m_white))
         total_helmet_ratio = colored_ratio + white_ratio
 
+        # Yüz/yanak içi ve çene altı kumaş drapajı analizi (duvar arka planını dışlamak için
+        # kutunun en dış %12'si yerine yüz/çene sınırındaki iç şeritler kontrol edilir)
+        low_y1 = y1 + int(bh * 0.48)
+        low_y2 = y1 + int(bh * 0.88)
+        cx_l1, cx_l2 = x1 + int(bw * 0.12), x1 + max(int(bw * 0.12) + 4, int(bw * 0.28))
+        cx_r1, cx_r2 = x1 + int(bw * 0.72), x1 + max(int(bw * 0.72) + 4, int(bw * 0.88))
+        left_cheek = frame_bgr[low_y1:low_y2, cx_l1:cx_l2]
+        right_cheek = frame_bgr[low_y1:low_y2, cx_r1:cx_r2]
+
+        chin_y1 = y1 + int(bh * 0.80)
+        chin_x1 = x1 + int(bw * 0.28)
+        chin_x2 = x2 - int(bw * 0.28)
+        chin_roi = frame_bgr[chin_y1:y2, chin_x1:chin_x2]
+
         # Kural 1: Canlı endüstriyel renge sahip baretler (Sarı, Turuncu, Kırmızı, Mavi, Yeşil)
-        # Başörtüleri genelde koyu, mat veya pastel renktedir. Canlı plastik renk kubbenin
-        # en az %18'inde yoğunlaşmışsa baret onaylanır.
         if colored_ratio >= 0.18:
+            # Renkli başörtüsü kontrolü: tepe kubbesindeki baskın renk (ton+doygunluk+parlaklık) yanak/çenede de devam ediyorsa kumaştır
+            if left_cheek.size > 0 and right_cheek.size > 0:
+                crown_h_mean = int(np.median(H[m_colored_helmet]))
+                crown_s_mean = int(np.median(S[m_colored_helmet]))
+                crown_v_mean = int(np.median(V[m_colored_helmet]))
+                def _match_fabric_ratio(roi):
+                    rhsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+                    dh = np.abs(rhsv[:, :, 0].astype(int) - crown_h_mean)
+                    dh = np.minimum(dh, 180 - dh)
+                    ds = np.abs(rhsv[:, :, 1].astype(int) - crown_s_mean)
+                    dv = np.abs(rhsv[:, :, 2].astype(int) - crown_v_mean)
+                    return float(np.mean((dh <= 10) & (ds <= 45) & (dv <= 60)))
+                l_match = _match_fabric_ratio(left_cheek)
+                r_match = _match_fabric_ratio(right_cheek)
+                c_match = _match_fabric_ratio(chin_roi) if chin_roi.size > 0 else 0.0
+                if (l_match > 0.35 and r_match > 0.35) or (c_match > 0.45 and (l_match > 0.25 or r_match > 0.25)):
+                    return False, colored_ratio, "headscarf_colored_draping"
+
             return True, colored_ratio, "colored_helmet_confirmed"
 
-        # Kural 2: Beyaz Baret Doğrulaması (Beyaz Başörtüsü / Şal Ayrımı)
-        if white_ratio >= 0.22:
-            # Beyaz başörtüsü yanakları ve çene altını sararak boyuna iner.
-            # Baret ise kulakların yukarısında biter; yanaklarda kumaş bulunmaz.
-            low_y1 = y1 + int(bh * 0.45)
-            low_y2 = y1 + int(bh * 0.85)
-            lat_w = max(4, int(bw * 0.22))
+        # Kural 2: Beyaz Baret Doğrulaması (Beyaz/Krem Başörtüsü ve Şal Ayrımı)
+        highlight_ratio = float(np.mean(V >= 195))
+        if white_ratio >= 0.22 and (white_ratio >= 0.28 or highlight_ratio >= 0.08):
+            if left_cheek.size > 0 and right_cheek.size > 0:
+                def _white_fabric_ratio(roi):
+                    rhsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+                    rlum = (roi[:, :, 0].astype(int) + roi[:, :, 1] + roi[:, :, 2]) // 3
+                    return float(np.mean((rhsv[:, :, 1] <= 60) & (rhsv[:, :, 2] >= 135) & (rlum >= 130)))
 
-            left_lat = frame_bgr[low_y1:low_y2, x1:x1 + lat_w]
-            right_lat = frame_bgr[low_y1:low_y2, x2 - lat_w:x2]
+                w_l = _white_fabric_ratio(left_cheek)
+                w_r = _white_fabric_ratio(right_cheek)
+                w_c = _white_fabric_ratio(chin_roi) if chin_roi.size > 0 else 0.0
 
-            if left_lat.size > 0 and right_lat.size > 0:
-                hsv_l = cv2.cvtColor(left_lat, cv2.COLOR_BGR2HSV)
-                hsv_r = cv2.cvtColor(right_lat, cv2.COLOR_BGR2HSV)
-                lum_l = (left_lat[:, :, 0].astype(int) + left_lat[:, :, 1] + left_lat[:, :, 2]) // 3
-                lum_r = (right_lat[:, :, 0].astype(int) + right_lat[:, :, 1] + right_lat[:, :, 2]) // 3
-
-                w_l = (hsv_l[:, :, 1] <= 45) & (hsv_l[:, :, 2] >= 165) & (lum_l >= 160)
-                w_r = (hsv_r[:, :, 1] <= 45) & (hsv_r[:, :, 2] >= 165) & (lum_r >= 160)
-
-                # Yanak/boyun bölgesinde de yoğun beyaz kumaş varsa bu bir başörtüsüdür!
-                if np.mean(w_l) > 0.30 and np.mean(w_r) > 0.30:
+                # Yanak içlerinde ve/veya çene altında sürekli beyaz kumaş varsa başörtüsüdür
+                if (w_l > 0.35 and w_r > 0.35 and w_c > 0.35) or (w_l > 0.50 and w_r > 0.50):
                     return False, white_ratio, "headscarf_white_draping"
 
             return True, white_ratio, "white_helmet_confirmed"
@@ -320,13 +352,20 @@ class HelmetDecisionEngine:
     değil, o kişinin son birkaç karesindeki oylara göre verir.
     """
 
-    WINDOW = 6             # Kişi başına saklanan son kare sayısı (hızlı reaksiyon)
+    WINDOW = 8             # Kişi başına saklanan son kare sayısı (kararlı takip)
     MAX_MISSED = 15        # Kişi kaç kare görünmezse takipten düşer (~0.5 sn)
 
-    HELMET_MIN_CONF = 0.68 # Baret kararı için model güven eşiği
+    HELMET_MIN_CONF = 0.40 # Baret kararı için güven eşiği (beyaz baret için düşürüldü; başörtüsünü renk/doku doğrulayıcı eler)
     HEAD_MIN_CONF = 0.40   # Baretsiz kararı için model güven eşiği (ihlal kaçırmamak için duyarlı)
 
-    EDGE_MARGIN_RATIO = 0.05   # Kadraj kenarına bu oran kadar yakın kutu = kesik kafa (24px)
+    # Baretsiz görülen kişinin Baretli'ye dönmesi için (yana dönen başörtüsüne karşı)
+    RETURN_FRAMES = 8           # arada 'head' olmadan gereken art arda baret karesi
+    RETURN_CONF = 0.42          # bu karelerin ortalama güveni en az bu olmalı
+
+    # Baretli kişinin Baretsiz'e dönmesi için (hareket bulanıklığına karşı)
+    REMOVE_FRAMES = 5           # arada baret görülmeden art arda 'head' karesi
+
+    EDGE_MARGIN_RATIO = 0.015  # Kadraj kenarına çok yakın kesik kutuları filtrele
     MIN_HEAD_RATIO = 0.06      # Kafa yüksekliği kare yüksekliğinin en az %6'sı olmalı
     MIN_ASPECT = 0.65          # Kafa kutusu yükseklik/genişlik alt sınırı
     MAX_ASPECT = 1.90          # Kafa kutusu yükseklik/genişlik üst sınırı
@@ -359,6 +398,32 @@ class HelmetDecisionEngine:
         if name == 'head' or 'head' in name:
             return 'head'
         return None  # person, vest vb. sınıflar karar için kullanılmaz
+
+    @staticmethod
+    def merge_nested(detections, overlap=0.65):
+        """
+        Küçük kutunun en az %65'i başka bir kutunun içindeyse ikisi aynı kafadır.
+        Skoru yüksek olan kalır; skorlar yakınsa (fark < 0.14) 'head' tercih edilir.
+        """
+        def area(b):
+            return max(0, b[2] - b[0]) * max(0, b[3] - b[1])
+
+        def same_head(a, b):
+            inter = (max(0, min(a[2], b[2]) - max(a[0], b[0]))
+                     * max(0, min(a[3], b[3]) - max(a[1], b[1])))
+            smaller = min(area(a), area(b))
+            return smaller > 0 and inter / float(smaller) >= overlap
+
+        ordered = sorted(
+            detections,
+            key=lambda d: d['conf'] + (0.14 if d['type'] == 'head' else 0.0),
+            reverse=True,
+        )
+        kept = []
+        for det in ordered:
+            if not any(same_head(det['box'], k['box']) for k in kept):
+                kept.append(det)
+        return kept
 
     @staticmethod
     def _match_score(track_box, det_box):
@@ -475,6 +540,12 @@ class HelmetDecisionEngine:
         req_conf = self.HELMET_MIN_CONF if det['type'] == 'helmet' else max(conf_threshold, self.HEAD_MIN_CONF)
         valid = det['conf'] >= req_conf and self.is_fully_visible(det['box'], frame_w, frame_h)
         track['votes'].append((det['type'], det['conf']) if valid else (None, 0.0))
+        if valid:
+            if det['type'] == 'helmet':
+                streak = track.get('helmet_streak', []) + [det['conf']]
+                track['helmet_streak'] = streak[-self.RETURN_FRAMES:]
+            elif [v for v, _ in track['votes'][-2:]] == ['head', 'head']:
+                track['helmet_streak'] = []  # tek karelik hata seriyi bozmaz
         if len(track['votes']) > self.WINDOW:
             track['votes'].pop(0)
 
@@ -491,19 +562,27 @@ class HelmetDecisionEngine:
             track['conf'] = 0.0
             return
 
-        # Son oyların dağılımı (son 6 karelik pencere)
-        recent_votes = votes[-6:]
+        # Son oyların dağılımı (son 8 karelik pencere)
+        recent_votes = votes[-self.WINDOW:]
         head_count = recent_votes.count('head')
         helmet_count = recent_votes.count('helmet')
 
         prev_state = track.get('state', 'pending')
 
+        streak = track.get('helmet_streak', [])
+        can_return = (len(streak) >= self.RETURN_FRAMES
+                      and sum(streak) / len(streak) >= self.RETURN_CONF)
+
         # 1. İSG ÖNCELİK KURALI: Baretsiz İhlal (Anında Reaksiyon)
-        # Baret çıkarıldığında beklemeden alarm vermek için:
-        if head_count >= 2 or (len(recent_votes) >= 1 and recent_votes[-1] == 'head' and head_count >= helmet_count):
+        if prev_state == 'head':
+            new_state = 'helmet' if can_return else 'head'
+        elif prev_state == 'helmet':
+            removed = recent_votes[-self.REMOVE_FRAMES:] == ['head'] * self.REMOVE_FRAMES
+            new_state = 'head' if removed else 'helmet'
+        elif head_count >= 2 or (len(recent_votes) >= 2 and recent_votes[-1] == 'head' and head_count >= helmet_count):
             new_state = 'head'
-        # 2. GÜVENLİ DURUM: Baret Teyidi (Kararlı Baret Tespiti)
-        elif helmet_count >= 2 and helmet_count > head_count:
+        # 2. GÜVENLİ DURUM: Kararlı Baret Teyidi (anlık 1-2 kare başörtüsü sıçramalarını eler)
+        elif helmet_count >= 4 and helmet_count >= head_count + 3:
             new_state = 'helmet'
         else:
             new_state = prev_state if prev_state in ('head', 'helmet') else 'pending'
@@ -523,8 +602,82 @@ class HelmetDecisionEngine:
 
 
 # ==============================================================================
-# 3. VİDEO VE YOLOV8 ÇIKARIM İŞ PARÇACIĞI (QTHREAD)
+# 3. MODEL YÖNETİCİSİ VE VİDEO / YOLOV8 ÇIKARIM İŞ PARÇACIĞI
 # ==============================================================================
+class ModelEngine(QObject):
+    """
+    YOLO modelini ve GPU (CUDA) motorunu uygulama açılışında arka planda
+    yükleyip ısıtarak kamera başlatma anındaki ~25-35 sn'lik ilk CUDA beklemesini
+    kamera akışından ayırır.
+    """
+    status_updated = pyqtSignal(str)
+    ready_changed = pyqtSignal(bool)
+
+    def __init__(self, model_path="best.pt"):
+        super().__init__()
+        self.model_path = get_model_path(model_path)
+        self.model = None
+        self.device = "cpu"
+        self.is_ready = False
+        self._loading = False
+        self._lock = threading.Lock()
+
+    def start_async_warmup(self):
+        """Model yükleme ve ilk GPU ısınmasını arka planda başlatır (tekrarsız)."""
+        with self._lock:
+            if self.is_ready or self._loading:
+                return
+            self._loading = True
+        threading.Thread(target=self._load_and_warmup, daemon=True).start()
+
+    def _load_and_warmup(self):
+        try:
+            if not HAS_YOLO:
+                self.status_updated.emit("⚠️ Ultralytics / PyTorch kütüphaneleri eksik!")
+                return
+
+            target_path = (
+                self.model_path
+                if (self.model_path and os.path.exists(self.model_path))
+                else get_model_path(self.model_path)
+            )
+            if not os.path.exists(target_path):
+                self.status_updated.emit(
+                    f"⚠️ Model dosyası '{self.model_path}' bulunamadı. Lütfen best.pt dosyasını ekleyin."
+                )
+                return
+
+            device = 0 if torch.cuda.is_available() else 'cpu'
+            if hasattr(torch, 'set_num_threads'):
+                torch.set_num_threads(4)
+
+            device_label = "GPU (CUDA)" if device == 0 else "CPU"
+            self.status_updated.emit(
+                f"⏳ Model ve {device_label} motoru hazırlanıyor: {os.path.basename(target_path)}..."
+            )
+
+            model = YOLO(target_path)
+            # İlk CUDA/cuDNN çekirdek derlemesini kamera açılışını bloklamadan tamamla
+            if device == 0:
+                dummy = np.zeros((480, 640, 3), dtype=np.uint8)
+                model(dummy, imgsz=640, conf=0.25, verbose=False, device=0)
+
+            with self._lock:
+                self.model = model
+                self.device = device
+                self.is_ready = True
+
+            self.status_updated.emit(
+                f"Model Yüklendi: {os.path.basename(target_path)} (Cihaz: {device_label})"
+            )
+            self.ready_changed.emit(True)
+        except Exception as e:
+            self.status_updated.emit(f"Model Yükleme Hatası: {str(e)}")
+        finally:
+            with self._lock:
+                self._loading = False
+
+
 class VideoDetectionThread(QThread):
     """
     Video yakalama ve YOLOv8 çıkarımını ana GUI'yi dondurmadan
@@ -536,15 +689,16 @@ class VideoDetectionThread(QThread):
     fps_measured = pyqtSignal(float)
     twin_updated = pyqtSignal(list)   # Dijital ikiz paneli için tüm kişilerin (bekleme dahil) durumu
 
-    def __init__(self, camera_index=0, model_path="best.pt"):
+    def __init__(self, camera_index=0, model_path="best.pt", model_engine=None):
         super().__init__()
         self.camera_index = camera_index
         self.model_path = get_model_path(model_path)
+        self.model_engine = model_engine
         self.conf_threshold = 0.45
         self.iou_threshold = 0.45
         self.running = False
-        self.model = None
-        self.device = "cpu"
+        self.model = model_engine.model if (model_engine and model_engine.is_ready) else None
+        self.device = model_engine.device if (model_engine and model_engine.is_ready) else "cpu"
         self.mutex = QMutex()
         self.decision_engine = HelmetDecisionEngine()  # Kişi bazlı takip + bekleme + histerezis kararı
         self._inference_error_reported = False
@@ -589,9 +743,11 @@ class VideoDetectionThread(QThread):
         """30 FPS hedefiyle kamera okuma ve YOLOv8 tespit döngüsü."""
         self.running = True
 
-        # Model henüz yüklenmediyse yüklemeyi dene
-        if self.model is None:
-            self.load_model()
+        # Paylaşılan motor varsa kamera açılışını bloklamadan arka planda ısıt
+        if self.model_engine is not None:
+            self.model_engine.start_async_warmup()
+        elif self.model is None:
+            threading.Thread(target=self.load_model, daemon=True).start()
 
         # Kamera yakalama nesnesini başlat (Windows için DirectShow öncelikli)
         cap = cv2.VideoCapture(self.camera_index, cv2.CAP_DSHOW)
@@ -631,6 +787,24 @@ class VideoDetectionThread(QThread):
             active_conf = self.conf_threshold
             self.mutex.unlock()
 
+            if self.model is None and self.model_engine is not None and self.model_engine.is_ready:
+                self.model = self.model_engine.model
+                self.device = self.model_engine.device
+
+            if self.model is None:
+                # GPU motoru ısınırken kamerayı bekletme; canlı görüntüyü hemen göster
+                cv2.rectangle(annotated_frame, (10, 10), (390, 42), (15, 23, 42), -1)
+                cv2.putText(
+                    annotated_frame,
+                    "AI GPU Motoru Hazirlaniyor...",
+                    (20, 32),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    (56, 189, 248),
+                    2,
+                    cv2.LINE_AA
+                )
+
             if self.model is not None:
                 try:
                     # YOLOv8 çıkarımı: Kişinin takipte kalması için modele biraz daha düşük
@@ -638,12 +812,13 @@ class VideoDetectionThread(QThread):
                     # üzerindeki tespitlerden gelir (HelmetDecisionEngine._push_vote).
                     # agnostic_nms=True: aynı kafa üzerindeki baret/kafa kutularından
                     # yalnızca skoru yüksek olan kalır (simetrik eleme).
+                    infer_imgsz = 640 if self.device == 0 else 480
                     results = self.model(
                         annotated_frame,
-                        imgsz=384,
+                        imgsz=infer_imgsz,
                         conf=max(0.20, active_conf * 0.6),
                         iou=self.iou_threshold,
-                        agnostic_nms=True,
+                        agnostic_nms=False,
                         verbose=False,
                         device=self.device
                     )
@@ -651,6 +826,9 @@ class VideoDetectionThread(QThread):
                     frame_h, frame_w = annotated_frame.shape[:2]
                     raw_detections = []
                     if results and len(results) > 0:
+                        helmet_min_conf = HelmetDecisionEngine.HELMET_MIN_CONF
+                        cand_helmets = []
+                        cand_heads = []
                         for box in results[0].boxes:
                             cls_id = int(box.cls[0])
                             class_name = str(self.model.names.get(cls_id, cls_id))
@@ -659,26 +837,72 @@ class VideoDetectionThread(QThread):
                                 continue
                             raw_conf = float(box.conf[0])
                             x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
-
-                            # ÇİFT KATMANLI DOĞRULAMA (HYBRID VERIFICATION):
-                            # Başörtüsü / Türban / Saç tespitlerinin yanlışlıkla baret (helmet)
-                            # sayılmasını önlemek için 2 adımlı fiziksel & geometrik filtre uygula.
                             if det_type == 'helmet':
-                                # 1. Adım: Yüksek Model Güven Eşiği (En az %70 olmalı)
-                                if raw_conf < 0.70:
-                                    det_type = 'head'  # Şüpheli tespit -> Fail-safe ile baretsiz kabul et
-                                else:
-                                    # 2. Adım: Endüstriyel Baret Rengi ve Kumaş/Drapaj Analizi
-                                    is_valid_helmet, color_ratio, reason = HelmetColorVerifier.verify(frame, (x1, y1, x2, y2))
-                                    if not is_valid_helmet:
-                                        # Baret rengi/materyali yok veya kumaş drapajı var -> Kesinlikle İhlal (Baretsiz)
-                                        det_type = 'head'
+                                cand_helmets.append((raw_conf, (x1, y1, x2, y2)))
+                            else:
+                                cand_heads.append((raw_conf, (x1, y1, x2, y2)))
+
+                        def _box_iou(a, b):
+                            ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+                            ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+                            inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+                            if inter == 0:
+                                return 0.0
+                            ua = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+                            return inter / float(ua) if ua > 0 else 0.0
+
+                        suppressed_head_indices = set()
+                        for h_conf, h_box in cand_helmets:
+                            # Aynı kafa üzerinde rekabet eden 'head' kutusu var mı kontrol et
+                            competing_head_conf = 0.0
+                            competing_idx = -1
+                            for idx, (hd_conf, hd_box) in enumerate(cand_heads):
+                                if _box_iou(h_box, hd_box) >= 0.35 and hd_conf > competing_head_conf:
+                                    competing_head_conf = hd_conf
+                                    competing_idx = idx
+
+                            # Model kararsızsa (örn. başörtüsünde hem head hem helmet ~0.45-0.55) -> fail-safe 'head'
+                            is_ambiguous = (
+                                competing_head_conf >= h_conf
+                                or (competing_head_conf >= 0.33 and (h_conf - competing_head_conf) < 0.14)
+                            )
+
+                            final_type = 'helmet'
+                            if is_ambiguous:
+                                final_type = 'head'
+                            else:
+                                # Düşük skorlu ama beyaz/renkli barete uyan kutu ihlal sayılmaz:
+                                # 'helmet' kalır, eşik altında olduğu için oy vermez (beklemede).
+                                is_valid_helmet, color_ratio, reason = HelmetColorVerifier.verify(frame, h_box)
+                                if not is_valid_helmet:
+                                    final_type = 'head'
+
+                            if final_type == 'helmet' and competing_idx >= 0:
+                                suppressed_head_indices.add(competing_idx)
 
                             raw_detections.append({
-                                'type': det_type,
-                                'conf': raw_conf,
-                                'box': (x1, y1, x2, y2),
+                                'type': final_type,
+                                'conf': max(h_conf, competing_head_conf) if final_type == 'head' else h_conf,
+                                'box': h_box,
                             })
+
+                        for idx, (hd_conf, hd_box) in enumerate(cand_heads):
+                            if idx in suppressed_head_indices:
+                                continue
+                            # Onaylı bir baret kutusuyla yüksek oranda örtüşen düşük skorlu head kutusunu ele
+                            if any(
+                                d['type'] == 'helmet' and _box_iou(d['box'], hd_box) >= 0.45
+                                for d in raw_detections
+                            ):
+                                continue
+                            raw_detections.append({
+                                'type': 'head',
+                                'conf': hd_conf,
+                                'box': hd_box,
+                            })
+
+                    # İç içe kutuları tek kişiye indir (ör. başörtüsünde yüz + tüm kafa)
+                    raw_detections = HelmetDecisionEngine.merge_nested(raw_detections)
 
                     tracks = self.decision_engine.update(raw_detections, frame_w, frame_h, active_conf)
 
@@ -861,8 +1085,11 @@ class MainWindow(QMainWindow):
         self._refresh_serial_ports()
         self._auto_connect_arduino()
 
-        # Başlangıçta Model Durumunu Doğrula
+        # Başlangıçta Model Durumunu Doğrula ve GPU Motorunu Arka Planda Hazırla
+        self.model_engine = ModelEngine("best.pt")
+        self.model_engine.status_updated.connect(self.on_status_updated)
         self._check_initial_model_status()
+        self.model_engine.start_async_warmup()
 
     def _check_initial_model_status(self):
         """Uygulama açılışında best.pt model dosyasının varlığını kontrol eder."""
@@ -1545,8 +1772,13 @@ class MainWindow(QMainWindow):
         """Kamerayı ve YOLO iş parçacığını başlatır."""
         cam_idx = self.combo_cam.currentIndex()
 
-        self.video_thread = VideoDetectionThread(camera_index=cam_idx, model_path=get_model_path("best.pt"))
-        self.video_thread.set_confidence(0.45)
+        self.video_label.setText("⏳ Kamera başlatılıyor...")
+        self.video_thread = VideoDetectionThread(
+            camera_index=cam_idx,
+            model_path=get_model_path("best.pt"),
+            model_engine=self.model_engine,
+        )
+        self.video_thread.set_confidence(0.40)
         self.video_thread.frame_processed.connect(self.on_frame_received)
         self.video_thread.error_occurred.connect(self.on_camera_error)
         self.video_thread.status_updated.connect(self.on_status_updated)
@@ -1823,8 +2055,8 @@ class MainWindow(QMainWindow):
         ports = ArduinoManager.get_available_ports()
         if ports:
             self.combo_ports.addItems(ports)
-            if "COM5" in ports:
-                self.combo_ports.setCurrentText("COM5")
+            # USB/Arduino portu get_available_ports() tarafından ilk sıraya alınır
+            self.combo_ports.setCurrentIndex(0)
         else:
             self.combo_ports.addItem("Port Bulunamadı")
 
