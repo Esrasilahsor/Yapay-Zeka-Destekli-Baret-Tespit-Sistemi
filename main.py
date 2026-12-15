@@ -54,6 +54,7 @@ from PyQt5.QtWidgets import (
 )
 
 from digital_twin import DigitalTwinWidget  # Sağ panel: kişilerin 2.5D dijital ikiz animasyonu
+from person_verifier import PersonVerifier   # 2. aşama: hayalet (insana ait olmayan) tespitleri eler
 
 
 # Çalışma dizininden bağımsız model konumu tespiti
@@ -688,6 +689,7 @@ class VideoDetectionThread(QThread):
     status_updated = pyqtSignal(str)
     fps_measured = pyqtSignal(float)
     twin_updated = pyqtSignal(list)   # Dijital ikiz paneli için tüm kişilerin (bekleme dahil) durumu
+    perception_stats = pyqtSignal(int)  # Kişi doğrulama katmanının elediği toplam hayalet tespit sayısı
 
     def __init__(self, camera_index=0, model_path="best.pt", model_engine=None):
         super().__init__()
@@ -702,6 +704,9 @@ class VideoDetectionThread(QThread):
         self.mutex = QMutex()
         self.decision_engine = HelmetDecisionEngine()  # Kişi bazlı takip + bekleme + histerezis kararı
         self._inference_error_reported = False
+        self.person_verifier = PersonVerifier(BASE_DIR)  # Arka planda yüklenir; hazır olana kadar devre dışı
+        self._verifier_status_reported = False
+        self._last_filtered_total = 0
 
     def set_confidence(self, conf: float):
         """Güven eşiğini dinamik olarak günceller."""
@@ -903,6 +908,19 @@ class VideoDetectionThread(QThread):
 
                     # İç içe kutuları tek kişiye indir (ör. başörtüsünde yüz + tüm kafa)
                     raw_detections = HelmetDecisionEngine.merge_nested(raw_detections)
+
+                    # 2. AŞAMA DOĞRULAMA: İnsan vücuduna ait olmayan (hayalet) kafa/baret tespitlerini ele
+                    self.person_verifier.refresh(annotated_frame, self.device)
+                    raw_detections = self.person_verifier.filter(raw_detections, frame_h)
+                    if self.person_verifier.filtered_total != self._last_filtered_total:
+                        self._last_filtered_total = self.person_verifier.filtered_total
+                        self.perception_stats.emit(self._last_filtered_total)
+                    if not self._verifier_status_reported and (self.person_verifier.ready or self.person_verifier.failed):
+                        self._verifier_status_reported = True
+                        if self.person_verifier.ready:
+                            self.status_updated.emit("🛡 Kişi doğrulama katmanı aktif (hayalet tespit filtresi)")
+                        else:
+                            self.status_updated.emit("⚠️ Kişi doğrulama katmanı yüklenemedi; tek aşamalı tespit ile devam ediliyor")
 
                     tracks = self.decision_engine.update(raw_detections, frame_w, frame_h, active_conf)
 
@@ -1784,6 +1802,7 @@ class MainWindow(QMainWindow):
         self.video_thread.status_updated.connect(self.on_status_updated)
         self.video_thread.fps_measured.connect(self.on_fps_measured)
         self.video_thread.twin_updated.connect(self.twin_widget.update_people)
+        self.video_thread.perception_stats.connect(self.twin_widget.set_filter_stats)
 
         self.video_thread.start()
 
@@ -1839,6 +1858,7 @@ class MainWindow(QMainWindow):
             self._trigger_hazard_ui(head_cnt)
             self._handle_violation_event(head_cnt, helmet_cnt, detections, raw_frame)
             self.arduino.send_state('hazard')
+            self.twin_widget.set_system_state('hazard', head_cnt)
             self.consecutive_cleans = 0
         elif helmet_cnt > 0:
             if hasattr(self, 'logged_track_ids') and self.logged_track_ids:
@@ -1848,6 +1868,7 @@ class MainWindow(QMainWindow):
             if self.consecutive_cleans >= 2 or not self.is_flashing:
                 self._set_safe_ui(helmet_cnt)
                 self.arduino.send_state('safe')
+                self.twin_widget.set_system_state('safe', 0)
         else:
             if hasattr(self, 'logged_track_ids') and self.logged_track_ids:
                 self.logged_track_ids.clear()
@@ -1855,6 +1876,7 @@ class MainWindow(QMainWindow):
             if self.consecutive_cleans >= 2 or not self.is_flashing:
                 self._set_standby_ui()
                 self.arduino.send_state('standby')
+                self.twin_widget.set_system_state('standby', 0)
 
     @pyqtSlot(str)
     def on_camera_error(self, message):
